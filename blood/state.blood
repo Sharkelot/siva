@@ -140,7 +140,8 @@ priv fn run_download_child(data: str, id: str, req: DownloadRequest, root: Optio
         return ()
     }
     let resolved: ResolvedProgram = resolve_civitai(data)
-    let out: std.sys.Output = run_process(resolved.program, args ?? Vec.new<str>()) catch {
+    let (prog, wrapped): (str, Vec<str>) = env_wrap(resolved.program, args ?? Vec.new<str>(), "CIVITAI_API_KEY", civitai_api_key())
+    let out: std.sys.Output = run_process(prog, wrapped.view_of()) catch {
         std.sys.IoError { .. } => {
             update_job_status(data, id, "failed", .Some("failed to start Civitai CLI at ${resolved.program}"), .None, "", "")
             return ()

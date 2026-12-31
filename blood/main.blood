@@ -2,7 +2,7 @@
 /// Default: stdio (newline-delimited JSON-RPC, headless; needs only the
 /// ComfyUI backend on :8188). `--http [--bind 127.0.0.1:8765]`: HTTP
 /// streamable-style JSON-RPC on /mcp plus /health. The Rust binary in
-/// `../src` is the reference; this port mirrors its 43 tools, arg builders,
+/// `../src` is the reference; this port mirrors its 52 tools, arg builders,
 /// env vars (COMFY_LOCAL_URL, COMFY_WHERE) and launch line.
 namespace siva
 
@@ -161,6 +161,15 @@ pub fn tool_defs() -> Vec<(str, str, Vec<PropSpec>)> {
     d.push(("hf_search_models", "Search the HuggingFace hub API (`https://huggingface.co/api/models?search=...`). Returns ids, downloads, likes, gated/private flags.", [PropSpec { name: "query", json_type: "string", required: true }, PropSpec { name: "limit", json_type: "integer", required: false }]))
     d.push(("hf_download_model", "Download a HuggingFace file by repo_id+file or full URL into the ComfyUI-Shared model tree (folder from model_type). Gated repos return a 401 message naming the token to pass.", [PropSpec { name: "repo_id", json_type: "string", required: false }, PropSpec { name: "file", json_type: "string", required: false }, PropSpec { name: "url", json_type: "string", required: false }, PropSpec { name: "revision", json_type: "string", required: false }, PropSpec { name: "model_type", json_type: "string", required: false }, PropSpec { name: "token", json_type: "string", required: false }]))
     d.push(("troubleshoot", "Diagnose the backend in one call: queue, system_stats, object_info node count, expected_nodes presence, and a prompt_id verdict when given.", [PropSpec { name: "expected_nodes", json_type: "array", required: false }, PropSpec { name: "prompt_id", json_type: "string", required: false }]))
+    d.push(("auth_keys", "Manage API keys with `comfy auth list|set|remove` (civitai, huggingface). set takes provider + key, writes ~/.config/comfy-cli/secrets.json (the only place a key lives; CLI redacts it as ***). Keys are never echoed back.", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "provider", json_type: "string", required: false }, PropSpec { name: "key", json_type: "string", required: false }]))
+    d.push(("model_library", "Model library: action list_folders | list_folder(folder) | downloads | download_status(download_id) | download_cancel(download_id) | remove(model_names, confirm). `model list` is a table, not JSON — never used. remove requires confirm=true. `models show` is cloud-only and intentionally absent.", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "folder", json_type: "string", required: false }, PropSpec { name: "download_id", json_type: "string", required: false }, PropSpec { name: "model_names", json_type: "array", required: false }, PropSpec { name: "confirm", json_type: "boolean", required: false }]))
+    d.push(("health_check", "Read-only health: `comfy outdated` (warnings print to stdout before the JSON — parsed from the last JSON line) plus `comfy knowledge status`.", []))
+    d.push(("job_watch", "Tail the live event stream for a prompt_id with `comfy --json-stream jobs watch` (CLI --timeout per event; Blood has no wall-clock cap). Events are capped (max_events, default 50).", [PropSpec { name: "prompt_id", json_type: "string", required: true }, PropSpec { name: "timeout", json_type: "integer", required: false }, PropSpec { name: "max_events", json_type: "integer", required: false }]))
+    d.push(("quick_render", "Quick text2img with `comfy run --prompt` (bundled default workflow, no workflow file; SD1.5 preferred, an installed checkpoint is substituted and reported when missing). Returns a prompt_id.", [PropSpec { name: "prompt", json_type: "string", required: true }, PropSpec { name: "wait", json_type: "boolean", required: false }, PropSpec { name: "timeout", json_type: "integer", required: false }]))
+    d.push(("preview", "Render a previewable PNG from a media file with `comfy preview` (image -> thumbnail, video -> contact sheet, audio -> waveform).", [PropSpec { name: "file", json_type: "string", required: true }, PropSpec { name: "out", json_type: "string", required: false }, PropSpec { name: "width", json_type: "integer", required: false }, PropSpec { name: "grid", json_type: "string", required: false }]))
+    d.push(("node_ops", "Custom-node management (text output, parsed rows). action show (state installed|enabled|disabled|all, capped) is read-only; install/uninstall/update/enable/disable take nodes + confirm (default false) and require a backend restart to apply; save-snapshot / restore-snapshot snapshot the environment.", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "state", json_type: "string", required: false }, PropSpec { name: "nodes", json_type: "array", required: false }, PropSpec { name: "path", json_type: "string", required: false }, PropSpec { name: "output", json_type: "string", required: false }, PropSpec { name: "confirm", json_type: "boolean", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("cloud_status", "Comfy Cloud: action whoami|status|logout. Read-only, spends nothing (logout clears the local session and needs confirm=true).", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "confirm", json_type: "boolean", required: false }]))
+    d.push(("discover", "The full self-describing CLI surface with `comfy --json discover`: commands, schemas, error codes. Returned whole, capped at max_bytes (default 400000).", [PropSpec { name: "max_bytes", json_type: "integer", required: false }]))
     d
 }
 
@@ -193,7 +202,8 @@ pub fn get_json_or_err(ctx: AppCtx, path: str) -> std.json.Value needs { std.sys
 
 pub fn run_civitai(ctx: AppCtx, args: [str]) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let resolved: ResolvedProgram = resolve_civitai(ctx.data_dir)
-    let out: std.sys.Output = run_process(resolved.program, args) catch {
+    let (prog, wrapped): (str, Vec<str>) = env_wrap(resolved.program, args, "CIVITAI_API_KEY", civitai_api_key())
+    let out: std.sys.Output = run_process(prog, wrapped.view_of()) catch {
         std.sys.IoError { .. } => return json_err("failed to run Civitai CLI at ${resolved.program}"),
         std.sys.Nonzero { .. } => return json_err("civitai exited nonzero"),
     }
@@ -266,6 +276,15 @@ pub fn call_tool(ctx: AppCtx, name: str, args: std.json.Value) -> std.json.Value
         "hf_search_models" => tool_hf_search(ctx, args),
         "hf_download_model" => tool_hf_download(ctx, args),
         "troubleshoot" => tool_troubleshoot(ctx, args),
+        "auth_keys" => tool_auth_keys(ctx, args),
+        "model_library" => tool_model_library(ctx, args),
+        "health_check" => tool_health_check(ctx),
+        "job_watch" => tool_job_watch(ctx, args),
+        "quick_render" => tool_quick_render(ctx, args),
+        "preview" => tool_preview(ctx, args),
+        "node_ops" => tool_node_ops(ctx, args),
+        "cloud_status" => tool_cloud_status(ctx, args),
+        "discover" => tool_discover(ctx, args),
         _ => json_err("unknown tool: $name"),
     }
 }
@@ -546,7 +565,7 @@ pub fn tool_hf_search(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs
 }
 
 pub fn tool_hf_download(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let token: Option<str> = if str_arg(args, "token") is .Some(t) { .Some(t) } else { std.sys.Env.var("HF_TOKEN") }
+    let token: Option<str> = hf_token(str_arg(args, "token"))
     let out: std.json.Value = hf_download(str_arg(args, "repo_id"), str_arg(args, "file"), str_arg(args, "url"), str_arg(args, "revision"), str_arg(args, "model_type") ?? "diffusion_models", token, ctx.models_root)
     if str_field(out, "path") is .Some(p) && str_field(out, "loader") is .Some(l) {
         let filename: str = last_segment(p)
@@ -561,6 +580,197 @@ pub fn tool_hf_download(ctx: AppCtx, args: std.json.Value) -> std.json.Value nee
         return b.finish()
     }
     out
+}
+
+/// Run a `comfy` command without `--json`, returning `{ok, output}`.
+/// Used where the CLI prints text (node show / install / snapshots).
+pub fn call_text(ctx: AppCtx, args: [str]) -> std.json.Value needs { std.sys.Process } {
+    let out: std.sys.Output = run_process(ctx.comfy_bin, args) catch {
+        std.sys.IoError { .. } => return json_err("failed to run ${ctx.comfy_bin}"),
+        std.sys.Nonzero { .. } => return json_err("comfy exited nonzero"),
+    }
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("ok", .Bool { value: true })
+    b.push("output", .Str { value: out.stdout })
+    b.finish()
+}
+
+pub fn tool_auth_keys(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    if !(action == "list" || action == "set" || action == "remove") { return json_err("action must be list, set, or remove") }
+    if action != "list" {
+        let provider: str = str_arg(args, "provider") ?? ""
+        if !(provider == "civitai" || provider == "huggingface") { return json_err("provider must be civitai or huggingface") }
+        if action == "set" {
+            let key: str = str_arg(args, "key") ?? ""
+            if key.trim().is_empty() { return json_err("key is required") }
+            let v: std.json.Value = call_comfy(ctx, auth_args("set", .Some(provider.clone()), .Some(key)).view_of())
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("ok", .Bool { value: true })
+            b.push("provider", .Str { value: provider })
+            b.push("key", .Str { value: "***" })
+            b.push("result", v)
+            return b.finish()
+        }
+        return call_comfy(ctx, auth_args("remove", .Some(provider), .None).view_of())
+    }
+    call_comfy(ctx, auth_args("list", .None, .None).view_of())
+}
+
+pub fn tool_model_library(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    match action {
+        "list_folders" => call_comfy(ctx, models_list_folders_args().view_of()),
+        "list_folder" => if str_arg(args, "folder") is .Some(f) { call_comfy(ctx, models_list_folder_args(f).view_of()) } else { json_err("folder is required for list_folder") },
+        "downloads" => call_comfy(ctx, model_downloads_args().view_of()),
+        "download_status" => if str_arg(args, "download_id") is .Some(id) { call_comfy(ctx, model_download_status_args(id).view_of()) } else { json_err("download_id is required") },
+        "download_cancel" => if str_arg(args, "download_id") is .Some(id) { call_comfy(ctx, model_download_cancel_args(id).view_of()) } else { json_err("download_id is required") },
+        "remove" => {
+            let names: Vec<str> = str_list_arg(args, "model_names")
+            if names.is_empty() { return json_err("model_names must not be empty") }
+            if bool_arg(args, "confirm") != .Some(true) { return json_err("confirm=true is required to remove models") }
+            call_comfy(ctx, model_remove_args(names.view_of(), true).view_of())
+        },
+        _ => json_err("action must be list_folders, list_folder, downloads, download_status, download_cancel, or remove"),
+    }
+}
+
+pub fn tool_health_check(ctx: AppCtx) -> std.json.Value needs { std.sys.Process } {
+    let out: std.sys.Output = run_process(ctx.comfy_bin, ["outdated"].to_vec()) catch {
+        std.sys.IoError { .. } => return json_err("comfy outdated failed"),
+        std.sys.Nonzero { .. } => return json_err("comfy outdated exited nonzero"),
+    }
+    let outdated: std.json.Value = parse_last_json(out.stdout) ?? json_err("no JSON line in outdated output")
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("outdated", outdated)
+    b.push("knowledge", call_comfy(ctx, knowledge_status_args().view_of()))
+    b.finish()
+}
+
+pub fn tool_job_watch(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let prompt_id: str = str_arg(args, "prompt_id") ?? ""
+    if prompt_id.trim().is_empty() { return json_err("prompt_id is required") }
+    let timeout: u64 = std.num.clamp(u64_arg(args, "timeout") ?? 30, 1, 120)
+    let max_events: u64 = std.num.clamp(u64_arg(args, "max_events") ?? 50, 1, 200)
+    // `; exit 0` so a terminal error event (exit 1) still returns its stdout.
+    let cmd: str = ""
+    cmd.push(ctx.comfy_bin)
+    for a in job_watch_args(prompt_id.clone(), timeout) { cmd.push(" "); cmd.push(a) }
+    cmd.push("; exit 0")
+    let out: std.sys.Output = run_process("sh", ["-c", cmd].to_vec()) catch {
+        std.sys.IoError { .. } => return json_err("failed to run watch"),
+        std.sys.Nonzero { .. } => return json_err("watch exited nonzero"),
+    }
+    let events = std.buf.new<std.json.Value>()
+    for line in out.stdout.split("\n") {
+        if line.trim().is_empty() { continue }
+        if events.len() >= max_events { break }
+        events.push(std.json.Value.parse(line) ?? json_raw2(line))
+    }
+    let b: std.json.ObjectBuilder = std.json.object()
+    let count: u64 = events.len()
+    b.push("prompt_id", .Str { value: prompt_id })
+    b.push("timeout", std.json.Value.from_u64(timeout))
+    b.push("timed_out", .Bool { value: false })
+    b.push("events", .List { items: events })
+    b.push("count", std.json.Value.from_u64(count))
+    b.push("truncated", .Bool { value: false })
+    b.finish()
+}
+
+pub fn tool_quick_render(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    if str_arg(args, "prompt") is .Some(prompt) {
+        if validate_text("prompt", prompt) is .Some(e) { return json_err(e) }
+        call_comfy(ctx, quick_render_args(prompt, bool_arg(args, "wait") ?? false, u64_arg(args, "timeout")).view_of())
+    } else {
+        json_err("prompt is required")
+    }
+}
+
+pub fn tool_preview(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let file: str = str_arg(args, "file") ?? ""
+    if !is_file(file) { return json_err("file not found: $file") }
+    call_comfy(ctx, preview_args(file, str_arg(args, "out"), u64_arg(args, "width"), str_arg(args, "grid")).view_of())
+}
+
+pub fn tool_node_ops(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    match action {
+        "show" => {
+            let state: str = str_arg(args, "state") ?? "installed"
+            if !(state == "installed" || state == "enabled" || state == "disabled" || state == "all") { return json_err("state must be installed, enabled, disabled, or all") }
+            let v: std.json.Value = call_text(ctx, node_show_args(state).view_of())
+            if str_field(v, "output") is .Some(text) {
+                let parsed: std.json.Value = parse_node_show(text, std.num.clamp(u64_arg(args, "limit") ?? 100, 1, 500))
+                let b: std.json.ObjectBuilder = std.json.object()
+                b.push("state", .Str { value: state })
+                b.push("result", parsed)
+                return b.finish()
+            }
+            v
+        },
+        "install" | "uninstall" | "update" | "enable" | "disable" => {
+            let nodes: Vec<str> = str_list_arg(args, "nodes")
+            if nodes.is_empty() { return json_err("nodes must not be empty") }
+            if bool_arg(args, "confirm") != .Some(true) { return json_err("confirm=true is required for node $action") }
+            let v: std.json.Value = call_text(ctx, node_mutate_args(action, nodes.view_of()).view_of())
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("ok", .Bool { value: bool_field(v, "ok") ?? false })
+            b.push("action", .Str { value: action })
+            b.push("nodes", .List { items: std.buf.new<std.json.Value>() })
+            b.push("note", .Str { value: "restart the ComfyUI backend to apply" })
+            b.push("output", .Str { value: str_field(v, "output") ?? str_field(v, "error") ?? "" })
+            b.finish()
+        },
+        "save-snapshot" => {
+            let v: std.json.Value = call_text(ctx, node_save_snapshot_args(str_arg(args, "output")).view_of())
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("ok", .Bool { value: bool_field(v, "ok") ?? false })
+            b.push("action", .Str { value: "save-snapshot" })
+            b.push("note", .Str { value: "restart the ComfyUI backend to apply" })
+            b.push("output", .Str { value: str_field(v, "output") ?? str_field(v, "error") ?? "" })
+            b.finish()
+        },
+        "restore-snapshot" => {
+            if str_arg(args, "path") is .Some(path) {
+                if bool_arg(args, "confirm") != .Some(true) { return json_err("confirm=true is required for restore-snapshot") }
+                let v: std.json.Value = call_text(ctx, node_restore_snapshot_args(path).view_of())
+                let b: std.json.ObjectBuilder = std.json.object()
+                b.push("ok", .Bool { value: bool_field(v, "ok") ?? false })
+                b.push("action", .Str { value: "restore-snapshot" })
+                b.push("path", .Str { value: path })
+                b.push("note", .Str { value: "restart the ComfyUI backend to apply" })
+                b.push("output", .Str { value: str_field(v, "output") ?? str_field(v, "error") ?? "" })
+                b.finish()
+            } else {
+                json_err("path is required for restore-snapshot")
+            }
+        },
+        _ => json_err("action must be show, install, uninstall, update, enable, disable, save-snapshot, or restore-snapshot"),
+    }
+}
+
+pub fn tool_cloud_status(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    if !(action == "whoami" || action == "status" || action == "logout") { return json_err("action must be whoami, status, or logout") }
+    if action == "logout" && bool_arg(args, "confirm") != .Some(true) { return json_err("confirm=true is required for logout") }
+    call_comfy(ctx, cloud_args(action).view_of())
+}
+
+pub fn tool_discover(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let max: u64 = std.num.clamp(u64_arg(args, "max_bytes") ?? 400000, 1000, 2000000)
+    let v: std.json.Value = call_comfy(ctx, discover_args().view_of())
+    let text: str = v.encode()
+    if text.len() > max {
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("truncated", .Bool { value: true })
+        b.push("max_bytes", std.json.Value.from_u64(max))
+        b.push("bytes", std.json.Value.from_u64(text.len()))
+        b.push("preview", .Str { value: text[0..max].clone() })
+        b.finish()
+    } else {
+        v
+    }
 }
 
 pub fn tool_troubleshoot(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Process } {
@@ -687,11 +897,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     0
 }
 
-test "tools list has 43" {
+test "tools list has 52" {
     let v: std.json.Value = tools_list_json()
     if v.get_view("tools") is .Some(view) {
         match view {
-            .List { items } => assert items.len() == 43,
+            .List { items } => assert items.len() == 52,
             _ => assert false,
         }
     } else {

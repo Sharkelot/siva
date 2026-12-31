@@ -384,6 +384,205 @@ pub fn models_search_args(query: Option<str>, folder: Option<str>, limit: Option
     a
 }
 
+// ---------- layer 2: auth / models / health / watch / render / nodes / cloud ----------
+
+/// `~/.config/comfy-cli/secrets.json` — the one place a key lives.
+pub fn secrets_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        return std.path.join(std.path.join(h, ".config/comfy-cli"), "secrets.json")
+    }
+    std.path.join(".config/comfy-cli", "secrets.json")
+}
+
+/// Read `providers.<provider>.key` from the secrets file (format written
+/// by `comfy auth set`). `.None` when absent / malformed.
+pub fn stored_key(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(secrets_path()) ?? ""
+    if text.is_empty() { return .None }
+    let v: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if v.get_view("providers") is .Some(providers) {
+        match providers {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if keys.get(i) == provider {
+                        let entry: std.json.Value = values.get(i)
+                        if str_field(entry, "key") is .Some(k) && !k.trim().is_empty() { return .Some(k) }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Resolution order for Civitai: env first, then `comfy auth`.
+pub fn civitai_api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("CIVITAI_API_KEY") is .Some(k) && !k.trim().is_empty() { return .Some(k) }
+    stored_key("civitai")
+}
+
+/// Resolution order for HuggingFace: per-call arg, env, then `comfy auth`.
+pub fn hf_token(arg: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if arg is .Some(t) && !t.trim().is_empty() { return .Some(t.clone()) }
+    if std.sys.Env.var("HF_TOKEN") is .Some(k) && !k.trim().is_empty() { return .Some(k) }
+    stored_key("huggingface")
+}
+
+/// Wrap a command with `env KEY=VALUE` so a stored key reaches a child
+/// (Blood's Process API has no env setter). Unchanged when value is absent.
+pub fn env_wrap(prog: str, args: [str], key: str, value: Option<str>) -> (str, Vec<str>) {
+    if value is .Some(v) && !v.trim().is_empty() {
+        let out: Vec<str> = Vec.new<str>()
+        push_str(mut out, "$key=$v")
+        push_str(mut out, prog)
+        for a in args { push_str(mut out, a) }
+        return ("env", out)
+    }
+    (prog.clone(), args.to_vec())
+}
+
+pub fn auth_args(action: str, provider: Option<str>, key: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "auth")
+    match action {
+        "set" => { push_str(mut a, "set"); push_str(mut a, provider ?? ""); push_str(mut a, "--key"); push_str(mut a, key ?? "") },
+        "remove" => { push_str(mut a, "remove"); push_str(mut a, provider ?? "") },
+        _ => push_str(mut a, "list"),
+    }
+    a
+}
+pub fn models_list_folders_args() -> Vec<str> { ["models", "list-folders"].to_vec() }
+pub fn models_list_folder_args(folder: str) -> Vec<str> { ["models", "list-folder", folder.clone()].to_vec() }
+pub fn model_downloads_args() -> Vec<str> { ["model", "downloads"].to_vec() }
+pub fn model_download_status_args(id: str) -> Vec<str> { ["model", "download-status", id.clone()].to_vec() }
+pub fn model_download_cancel_args(id: str) -> Vec<str> { ["model", "download-cancel", id.clone()].to_vec() }
+pub fn model_remove_args(names: [str], confirm: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "model"); push_str(mut a, "remove"); push_str(mut a, "--model-names")
+    push_str(mut a, std.text.join(names.to_vec(), " "))
+    if confirm { push_str(mut a, "--confirm") }
+    a
+}
+pub fn knowledge_status_args() -> Vec<str> { ["knowledge", "status"].to_vec() }
+/// `--json-stream` first: NDJSON events, final line is the envelope.
+pub fn job_watch_args(prompt_id: str, timeout: u64) -> Vec<str> {
+    ["--json-stream", "jobs", "watch", prompt_id.clone(), "--timeout", "$timeout", "--where", "local"].to_vec()
+}
+pub fn quick_render_args(prompt: str, wait: bool, timeout: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "run"); push_str(mut a, "--prompt"); push_str(mut a, prompt)
+    if wait { push_str(mut a, "--wait") }
+    if timeout is .Some(t) { push_str(mut a, "--timeout"); push_str(mut a, "$t") }
+    push_str(mut a, "--where"); push_str(mut a, "local")
+    a
+}
+pub fn preview_args(file: str, out: Option<str>, width: Option<u64>, grid: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "preview"); push_str(mut a, file)
+    if out is .Some(o) { push_str(mut a, "-o"); push_str(mut a, o) }
+    if width is .Some(w) { push_str(mut a, "--width"); push_str(mut a, "$w") }
+    if grid is .Some(g) { push_str(mut a, "--grid"); push_str(mut a, g) }
+    a
+}
+pub fn node_show_args(state: str) -> Vec<str> { ["node", "show", state.clone()].to_vec() }
+pub fn node_mutate_args(action: str, nodes: [str]) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "node"); push_str(mut a, action)
+    for n in nodes { push_str(mut a, n) }
+    a
+}
+pub fn node_save_snapshot_args(output: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "node"); push_str(mut a, "save-snapshot")
+    if output is .Some(o) { push_str(mut a, "--output"); push_str(mut a, o) }
+    a
+}
+pub fn node_restore_snapshot_args(path: str) -> Vec<str> { ["node", "restore-snapshot", path.clone()].to_vec() }
+pub fn cloud_args(action: str) -> Vec<str> { ["cloud", action.clone()].to_vec() }
+pub fn discover_args() -> Vec<str> { ["discover"].to_vec() }
+
+/// Last line that parses as JSON (e.g. `comfy outdated` prints warnings to
+/// stdout before the envelope). `.None` when no line parses.
+pub fn parse_last_json(text: str) -> Option<std.json.Value> {
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let line: str = (lines.get_view(lines.len() - 1 - i) ?? "").to_owned()
+        let parsed: std.json.Value = std.json.Value.parse(line.trim()) catch { std.json.Bad { .. } => continue }
+        return .Some(parsed)
+    }
+    .None
+}
+
+/// Parse `comfy node show <state>` text rows:
+/// `[    ENABLED    ]  Display Name   pack-id   (author: X   ) [1.2.3]`
+pub fn parse_node_show(text: str, limit: u64) -> std.json.Value {
+    let rows = std.buf.new<std.json.Value>()
+    let total: u64 = 0
+    for line in text.split("\n") {
+        let t: str = line.trim()
+        if !t.starts_with("[") || !t.contains("]") { continue }
+        let end: u64 = t.find("]") ?? continue
+        let state: str = t[1..end].trim()
+        let rest: view str = t[end + 1..].trim()
+        if rest.is_empty() { continue }
+        total = total + 1
+        if rows.len() >= limit { continue }
+        let body: str = ""
+        body.push(rest)
+        let version: str = ""
+        if rest.ends_with("]") {
+            let i: u64 = rest.len()
+            while i > 1 {
+                i = i - 1
+                if i + 2 <= rest.len() && rest[i..i + 2] == " [" {
+                    body = ""
+                    body.push(rest[0..i])
+                    version.push(rest[i + 2..rest.len() - 1])
+                    break
+                }
+            }
+        }
+        let author: str = ""
+        let head: str = ""
+        head.push(body)
+        if body.contains("(author:") {
+            let ai: u64 = body.find("(author:") ?? 0
+            let a1: str = ""
+            a1.push(body[ai + "(author:".len()..].trim())
+            author = if a1.ends_with(")") { a1[0..a1.len() - 1].trim() } else { a1 }
+            head = ""
+            head.push(body[0..ai].trim())
+        }
+        // Last whitespace-separated token of head is the pack id.
+        let tokens: Vec<str> = Vec.new<str>()
+        for tok in head.split(" ") { if !tok.trim().is_empty() { tokens.push(tok.clone()) } }
+        let name: str = ""
+        let id: str = ""
+        if tokens.len() == 1 { id = (tokens.get_view(0) ?? "").to_owned() } else if tokens.len() > 1 {
+            id = (tokens.get_view(tokens.len() - 1) ?? "").to_owned()
+            for j in 0..tokens.len() - 1 {
+                if j > 0 { name.push(" ") }
+                name.push((tokens.get_view(j) ?? "").to_owned())
+            }
+        }
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("state", .Str { value: state.clone() })
+        b.push("name", .Str { value: name })
+        b.push("id", .Str { value: id })
+        b.push("author", .Str { value: author })
+        b.push("version", .Str { value: version })
+        rows.push(b.finish())
+    }
+    let shown: u64 = rows.len()
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("rows", .List { items: rows })
+    out.push("shown", std.json.Value.from_u64(shown))
+    out.push("total", std.json.Value.from_u64(total))
+    out.push("truncated", .Bool { value: total > shown })
+    out.finish()
+}
+
 pub fn object_info_args(class: Option<str>) -> Vec<str> {
     let a: Vec<str> = Vec.new<str>()
     push_str(mut a, "nodes")
@@ -477,6 +676,38 @@ test "node browser builders" {
     assert catalog_categories_args(.Some("sampling"), .None) == ["nodes", "categories", "--prefix", "sampling"].to_vec()
     assert catalog_categories_args(.None, .None) == ["nodes", "categories"].to_vec()
     assert node_lookup_args("KSampler") == ["nodes", "show", "KSampler"].to_vec()
+}
+
+test "layer2 builders" {
+    assert auth_args("set", .Some("huggingface"), .Some("k")) == ["auth", "set", "huggingface", "--key", "k"].to_vec()
+    assert auth_args("list", .None, .None) == ["auth", "list"].to_vec()
+    assert models_list_folder_args("checkpoints") == ["models", "list-folder", "checkpoints"].to_vec()
+    assert model_remove_args(["a.safetensors", "b.safetensors"], true) == ["model", "remove", "--model-names", "a.safetensors b.safetensors", "--confirm"].to_vec()
+    assert job_watch_args("pid", 30).get_view(0) == .Some("--json-stream")
+    assert quick_render_args("a cat", false, .None).contains("--prompt")
+    assert preview_args("x.png", .None, .Some(480), .None) == ["preview", "x.png", "--width", "480"].to_vec()
+    assert cloud_args("whoami") == ["cloud", "whoami"].to_vec()
+    assert node_mutate_args("install", ["gguf"]) == ["node", "install", "gguf"].to_vec()
+}
+
+test "layer2 parsers" {
+    assert bool_field(parse_last_json("Warning: license\n{\"ok\": true}") ?? .Null, "ok") == .Some(true)
+    assert parse_last_json("no json") == .None
+    let v: std.json.Value = parse_node_show("[    ENABLED    ]  ComfyUI GGUF (molbal's fork)  comfyui-gguf-reboot  (author: molbal   ) [nightly]\n[ NOT INSTALLED ]  Foo Bar  foo-bar  (author: Unclaimed   ) [1.0.0]", 10)
+    assert u64_field(v, "total") == .Some(2)
+    if v.get_view("rows") is .Some(rows) {
+        match rows {
+            .List { items } => {
+                assert str_field(items.get(0), "id") == .Some("comfyui-gguf-reboot")
+                assert str_field(items.get(0), "state") == .Some("ENABLED")
+                assert str_field(items.get(0), "version") == .Some("nightly")
+            },
+            _ => assert false,
+        }
+    } else { assert false }
+    let capped: std.json.Value = parse_node_show("[ ENABLED ] A a (author: X) [1]\n[ ENABLED ] B b (author: Y) [2]", 1)
+    assert u64_field(capped, "shown") == .Some(1)
+    assert bool_field(capped, "truncated") == .Some(true)
 }
 
 test "misc arg builders" {
