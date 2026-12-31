@@ -102,6 +102,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid, req: DownloadRequest, token: Ca
         let resolved = resolve_civitai(&state.data_dir)?;
         let args = req.build_download_args(state.comfy_root.as_deref())?;
         let mut cmd = tokio::process::Command::new(&resolved.program);
+        if let Some(k) = crate::cli::civitai_api_key() { cmd.env("CIVITAI_API_KEY", k); }
         cmd.args(args).env("CIVITAI_NO_UPDATE_CHECK", "1").env("NO_COLOR", "1").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         match cmd.spawn() {
             Ok(child) => {

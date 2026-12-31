@@ -2,17 +2,18 @@
 
 The Rust binary (`src/`, `cargo build --release`) is the reference. The Blood
 port lives in `blood/` (package `siva`, Blood 0.0.28) and implements the same
-43 tools, the same headless stdio MCP default, the same `--http --bind
+52 tools, the same headless stdio MCP default, the same `--http --bind
 127.0.0.1:8765` mode, the same env (`COMFY_LOCAL_URL`, `COMFY_WHERE`), the same
 canonical backend `:8188`, and the same launch line
-`comfy launch --background -- --port 8188`. Nothing in the Rust tree changed.
+`comfy launch --background -- --port 8188`. Layer 2 was added to both trees
+together, so they stay at the same 52.
 
 Build the Blood binary:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 cd blood
-blood test            # 24 tests
+blood test            # 26 tests
 blood check && blood lint
 blood build -o siva   # gitignored; /siva in blood/.gitignore
 ```
@@ -31,11 +32,11 @@ blood build -o siva   # gitignored; /siva in blood/.gitignore
 | Clean build | `cargo build --release --locked`: **49.6 s** | `blood build -o siva`: **1.5 s** |
 | Binary size | **20 MB** (stripped, LTO fat) | **773 KB** (stripped) |
 | Idle RSS (initialize, stdio) | 6,092 KB | 2,824 KB |
-| Tests | `cargo test --locked`: **20 passed** | `blood test`: **24 passed** |
+| Tests | `cargo test --locked`: **24 passed** | `blood test`: **26 passed** |
 | Edit → check | cold `cargo check`: 14.2 s; warm: 0.08 s | one-line edit: **0.013 s** (incremental store); `blood check`: ok |
-| `tools/list` | 43 | 43 |
+| `tools/list` | 52 | 52 |
 | `server_info` live | comfyui 0.50.0, queue present | comfyui 0.50.0, queue present |
-| Hermes | `hermes -p research-goblin mcp test comfy-unified`: ✓ Connected, 43 tools | same, on `blood/siva`: ✓ Connected (592 ms), 43 tools |
+| Hermes | `hermes -p research-goblin mcp test comfy-unified`: ✓ Connected, 52 tools (re-verify) | same, on `blood/siva`: ✓ Connected (592 ms), 43 tools (pre layer 2) |
 
 Both numbers are real: Blood's win is cold start, not warm check — a warm
 `cargo check` (0.08 s) is in the same league as Blood's incremental check.
@@ -45,8 +46,9 @@ after `cargo clean`.
 
 ## Equivalence evidence
 
-- `tools/list` returns 43 tools from both binaries (names and order match
-  `README.md`).
+- `tools/list` returns 52 tools from both binaries (same set; Rust sorts by
+  name, Blood lists in registry order — see the verify scripts in the
+  layer-2 report). Names match `README.md`.
 - `server_info` against the live backend reports `comfyui_version 0.50.0` and
   a populated queue from both.
 - `troubleshoot` on the Blood binary: `object_info_node_count: 4779`,
@@ -61,7 +63,7 @@ after `cargo clean`.
   `--no-update-check`; the download returns a UUID and writes a job file.
 - `hf_search_models` returns live hub results; `hf_download_model` lands in
   `~/ComfyUI-Shared/models/<folder>` and reports bytes/loader.
-- `--http` on the Blood binary: `/health` → `siva 0.1.0`, `tools/list` → 43,
+- `--http` on the Blood binary: `/health` → `siva 0.1.0`, `tools/list` → 52,
   `server_info` live. (Port 8765 was already held by the Rust service in the
   test, so the Blood server was exercised on 8766.)
 
@@ -133,3 +135,16 @@ ecosystem.
   KSampler, downstream CheckpointLoaderSimple, path MODEL → IMAGE, types
   default 25, categories 851, lookup KSampler, aliases "load checkpoint" →
   `CheckpointLoaderSimple`). `nodes(action=ls)` caps at 100 rows by default.
+- Layer 2 (added 2026-12-31, both faces, 52 tools): `auth_keys`,
+  `model_library`, `health_check`, `job_watch`, `quick_render`, `preview`,
+  `node_ops`, `cloud_status`, `discover` — one live call per tool per binary.
+  Differences: Rust `job_watch` has a hard wall-clock cap (`run_capped`,
+  CLI `--timeout` is per-event); Blood uses `sh -c '…; exit 0'` to keep
+  stdout on exit 1 and reports `timed_out: false` always. Blood
+  `cloud_status(status)` signed out returns `{ok: false, error: "comfy exited
+  nonzero"}` where Rust keeps the envelope via `run_text_loose`. `node show`
+  is text in both (`--json` does not reach the `cm_cli` subprocess); rows are
+  parsed the same way. `comfy outdated` warnings precede the JSON in both;
+  parsed from the last JSON line. Key fallback is per-call arg → env →
+  `comfy auth` in both; Blood reaches the Civitai child via an `env` prefix
+  (its Process API has no env setter).

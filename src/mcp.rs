@@ -96,6 +96,14 @@ inp!(HfSearchInput { pub query: String, pub limit: Option<u32>, });
 inp!(HfDownloadInput { pub repo_id: Option<String>, pub file: Option<String>, pub url: Option<String>, pub revision: Option<String>, pub model_type: Option<String>, pub token: Option<String>, });
 inp!(TroubleshootInput { pub expected_nodes: Option<Vec<String>>, pub prompt_id: Option<String>, });
 inp!(LaunchInput { pub extra_args: Option<Vec<String>>, });
+inp!(AuthInput { pub action: String, pub provider: Option<String>, pub key: Option<String>, });
+inp!(ModelLibraryInput { pub action: String, pub folder: Option<String>, pub download_id: Option<String>, pub model_names: Option<Vec<String>>, pub confirm: Option<bool>, });
+inp!(WatchInput { pub prompt_id: String, pub timeout: Option<u32>, pub max_events: Option<u32>, });
+inp!(QuickRenderInput { pub prompt: String, pub wait: Option<bool>, pub timeout: Option<u32>, });
+inp!(PreviewInput { pub file: String, pub out: Option<String>, pub width: Option<u32>, pub grid: Option<String>, });
+inp!(NodeOpsInput { pub action: String, pub state: Option<String>, pub nodes: Option<Vec<String>>, pub path: Option<String>, pub output: Option<String>, pub confirm: Option<bool>, pub limit: Option<u32>, });
+inp!(CloudInput { pub action: String, pub confirm: Option<bool>, });
+inp!(DiscoverInput { pub max_bytes: Option<u32>, });
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SlotEdit {
@@ -476,7 +484,8 @@ impl ComfyUnified {
 
     #[tool(name = "hf_download_model", description = "Download a HuggingFace file by repo_id+file or full URL into the ComfyUI-Shared model tree (folder from model_type). Gated repos return a 401 message naming the token to pass. Verifies visibility via /object_info/<Loader> when the backend is up.")]
     async fn hf_download_model(&self, Parameters(i): Parameters<HfDownloadInput>) -> Result<CallToolResult, McpError> {
-        let token = i.token.clone().or_else(|| std::env::var("HF_TOKEN").ok());
+        // Per-call arg > HF_TOKEN env > `comfy auth` (secrets.json).
+        let token = cli::hf_token(i.token.as_deref());
         match hf::download(i.repo_id.as_deref(), i.file.as_deref(), i.url.as_deref(), i.revision.as_deref(), i.model_type.as_deref().unwrap_or("diffusion_models"), token.as_deref(), &self.state.models_root).await {
             Ok(mut out) => {
                 let filename = out.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -510,9 +519,147 @@ impl ComfyUnified {
         ok_json(out)
     }
 
+    // ----- layer 2 -----
+    #[tool(name = "auth_keys", description = "Manage API keys with `comfy auth list|set|remove` (civitai, huggingface). set takes provider + key, writes ~/.config/comfy-cli/secrets.json (the only place a key lives; CLI redacts it as ***). Keys are never echoed back.")]
+    async fn auth_keys(&self, Parameters(i): Parameters<AuthInput>) -> Result<CallToolResult, McpError> {
+        if !matches!(i.action.as_str(), "list" | "set" | "remove") { return Ok(tool_error("action must be list, set, or remove")); }
+        if i.action != "list" {
+            let Some(provider) = i.provider.as_deref() else { return Ok(tool_error("provider is required (civitai or huggingface)")) };
+            if !matches!(provider, "civitai" | "huggingface") { return Ok(tool_error("provider must be civitai or huggingface")); }
+            if i.action == "set" {
+                let Some(key) = i.key.as_deref().filter(|k| !k.trim().is_empty() && !k.chars().any(char::is_control)) else { return Ok(tool_error("key is required and must not contain control characters")) };
+                match self.cli.run_json(&cli::auth_args("set", Some(provider), Some(key))).await {
+                    // Defence in depth: never echo the key, even if the CLI changes format.
+                    Ok(v) => ok_json(json!({"ok": true, "provider": provider, "key": "***", "result": v})),
+                    Err(e) => Ok(tool_error(e)),
+                }
+            } else {
+                match self.cli.run_json(&cli::auth_args("remove", Some(provider), None)).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+            }
+        } else {
+            match self.cli.run_json(&cli::auth_args("list", None, None)).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+        }
+    }
+
+    #[tool(name = "model_library", description = "Model library: action list_folders | list_folder(folder) | downloads | download_status(download_id) | download_cancel(download_id) | remove(model_names, confirm). `model list` is a table, not JSON — never used. remove requires confirm=true. `models show` is cloud-only (models_show_local_unsupported) and intentionally absent.")]
+    async fn model_library(&self, Parameters(i): Parameters<ModelLibraryInput>) -> Result<CallToolResult, McpError> {
+        let args = match i.action.as_str() {
+            "list_folders" => cli::models_list_folders_args(),
+            "list_folder" => match i.folder.as_deref() { Some(f) if !f.trim().is_empty() => cli::models_list_folder_args(f), _ => return Ok(tool_error("folder is required for list_folder")) },
+            "downloads" => cli::model_downloads_args(),
+            "download_status" => match i.download_id.as_deref() { Some(id) if !id.trim().is_empty() => cli::model_download_status_args(id), _ => return Ok(tool_error("download_id is required")) },
+            "download_cancel" => match i.download_id.as_deref() { Some(id) if !id.trim().is_empty() => cli::model_download_cancel_args(id), _ => return Ok(tool_error("download_id is required")) },
+            "remove" => {
+                let Some(names) = i.model_names.filter(|n| !n.is_empty()) else { return Ok(tool_error("model_names must not be empty")) };
+                if !i.confirm.unwrap_or(false) { return Ok(tool_error("confirm=true is required to remove models")) }
+                cli::model_remove_args(&names, true)
+            }
+            _ => return Ok(tool_error("action must be list_folders, list_folder, downloads, download_status, download_cancel, or remove")),
+        };
+        match self.cli.run_json(&args).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "health_check", description = "Read-only health: `comfy outdated` (warnings print to stdout before the JSON — parsed from the last JSON line) plus `comfy knowledge status` (loaded / no cache, COMFY_KNOWLEDGE_URL).")]
+    async fn health_check(&self) -> Result<CallToolResult, McpError> {
+        let outdated = match self.cli.run_text(&["outdated".to_owned()]).await {
+            Ok(text) => cli::parse_last_json(&text).unwrap_or(json!({"ok": false, "error": "no JSON line in outdated output", "raw": text.chars().take(2000).collect::<String>()})),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        };
+        let knowledge = match self.cli.run_json(&cli::knowledge_status_args()).await { Ok(v) => v, Err(e) => json!({"ok": false, "error": e.to_string()}) };
+        ok_json(json!({"outdated": outdated, "knowledge": knowledge}))
+    }
+
+    #[tool(name = "job_watch", description = "Tail the live event stream for a prompt_id with `comfy --json-stream jobs watch` under a hard wall-clock cap (CLI --timeout is per-event only). Events are capped (max_events, default 50). Use after run_workflow / quick_render returns a prompt_id.")]
+    async fn job_watch(&self, Parameters(i): Parameters<WatchInput>) -> Result<CallToolResult, McpError> {
+        if i.prompt_id.trim().is_empty() { return Ok(tool_error("prompt_id is required")) }
+        let timeout = i.timeout.unwrap_or(30).clamp(1, 120);
+        let max_events = i.max_events.unwrap_or(50).clamp(1, 200) as usize;
+        let (stdout, timed_out) = self.cli.run_capped(&cli::job_watch_args(&i.prompt_id, timeout), u64::from(timeout) + 15).await;
+        let mut events: Vec<Value> = Vec::new();
+        for line in stdout.lines() {
+            if line.trim().is_empty() { continue; }
+            events.push(serde_json::from_str::<Value>(line).unwrap_or(json!({"raw": line})));
+        }
+        let truncated = events.len() > max_events;
+        events.truncate(max_events);
+        ok_json(json!({"prompt_id": i.prompt_id, "timeout": timeout, "timed_out": timed_out, "events": events, "count": events.len(), "truncated": truncated}))
+    }
+
+    #[tool(name = "quick_render", description = "Quick text2img with `comfy run --prompt` (bundled default workflow, no workflow file; SD1.5 checkpoint preferred, an installed checkpoint is substituted and reported when missing). Returns a prompt_id; watch with job_watch, fetch with fetch_outputs.")]
+    async fn quick_render(&self, Parameters(i): Parameters<QuickRenderInput>) -> Result<CallToolResult, McpError> {
+        if let Err(e) = check_query(&i.prompt, "prompt") { return Ok(tool_error(e)); }
+        match self.cli.run_json(&cli::quick_render_args(&i.prompt, i.wait.unwrap_or(false), i.timeout)).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "preview", description = "Render a previewable PNG from a media file with `comfy preview` (image -> thumbnail, video -> contact sheet, audio -> waveform). Returns the preview path; read it to see it.")]
+    async fn preview(&self, Parameters(i): Parameters<PreviewInput>) -> Result<CallToolResult, McpError> {
+        if !PathBuf::from(&i.file).is_file() { return Ok(tool_error(format!("file not found: {}", i.file))); }
+        match self.cli.run_json(&cli::preview_args(&i.file, i.out.as_deref(), i.width, i.grid.as_deref())).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "node_ops", description = "Custom-node management (text output, parsed rows). action show (state installed|enabled|disabled|all, capped) is read-only; install/uninstall/update/enable/disable take nodes + confirm (default false — nothing mutates without it) and require a backend restart to apply; save-snapshot (output optional) / restore-snapshot (path, confirm) snapshot the environment.")]
+    async fn node_ops(&self, Parameters(i): Parameters<NodeOpsInput>) -> Result<CallToolResult, McpError> {
+        match i.action.as_str() {
+            "show" => {
+                let state = i.state.as_deref().unwrap_or("installed");
+                if !matches!(state, "installed" | "enabled" | "disabled" | "all") { return Ok(tool_error("state must be installed, enabled, disabled, or all")) }
+                match self.cli.run_text(&cli::node_show_args(state)).await {
+                    Ok(text) => { let mut v = cli::parse_node_show(&text, i.limit.unwrap_or(100).clamp(1, 500) as usize); v["state"] = json!(state); ok_json(v) }
+                    Err(e) => Ok(tool_error(e)),
+                }
+            }
+            "install" | "uninstall" | "update" | "enable" | "disable" => {
+                let Some(nodes) = i.nodes.filter(|n| !n.is_empty()) else { return Ok(tool_error("nodes must not be empty")) };
+                if !i.confirm.unwrap_or(false) { return Ok(tool_error(format!("confirm=true is required for node {}", i.action))) }
+                match self.cli.run_text(&cli::node_mutate_args(&i.action, &nodes)).await {
+                    Ok(text) => ok_json(json!({"ok": true, "action": i.action, "nodes": nodes, "note": "restart the ComfyUI backend to apply", "output": text.chars().take(4000).collect::<String>()})),
+                    Err(e) => Ok(tool_error(e)),
+                }
+            }
+            "save-snapshot" => match self.cli.run_text(&cli::node_save_snapshot_args(i.output.as_deref())).await {
+                Ok(text) => ok_json(json!({"ok": true, "action": "save-snapshot", "note": "restart the ComfyUI backend to apply", "output": text.chars().take(4000).collect::<String>()})),
+                Err(e) => Ok(tool_error(e)),
+            },
+            "restore-snapshot" => {
+                let Some(path) = i.path else { return Ok(tool_error("path is required for restore-snapshot")) };
+                if !i.confirm.unwrap_or(false) { return Ok(tool_error("confirm=true is required for restore-snapshot")) }
+                match self.cli.run_text(&cli::node_restore_snapshot_args(&path)).await {
+                    Ok(text) => ok_json(json!({"ok": true, "action": "restore-snapshot", "path": path, "note": "restart the ComfyUI backend to apply", "output": text.chars().take(4000).collect::<String>()})),
+                    Err(e) => Ok(tool_error(e)),
+                }
+            }
+            _ => Ok(tool_error("action must be show, install, uninstall, update, enable, disable, save-snapshot, or restore-snapshot")),
+        }
+    }
+
+    #[tool(name = "cloud_status", description = "Comfy Cloud: action whoami|status|logout. Read-only, spends nothing (logout clears the local session and needs confirm=true).")]
+    async fn cloud_status(&self, Parameters(i): Parameters<CloudInput>) -> Result<CallToolResult, McpError> {
+        if !matches!(i.action.as_str(), "whoami" | "status" | "logout") { return Ok(tool_error("action must be whoami, status, or logout")) }
+        if i.action == "logout" && !i.confirm.unwrap_or(false) { return Ok(tool_error("confirm=true is required for logout")) }
+        // `cloud status` exits 1 when signed out but still prints the envelope.
+        match self.cli.run_text_loose(&cli::cloud_args(&i.action)).await {
+            Ok(text) => match cli::parse_last_json(&text) { Some(v) => ok_json(v), None => Ok(tool_error("cloud returned no JSON envelope")) },
+            Err(e) => Ok(tool_error(e)),
+        }
+    }
+
+    #[tool(name = "discover", description = "The full self-describing CLI surface with `comfy --json discover`: commands, schemas, error codes. Returned whole, capped at max_bytes (default 400000).")]
+    async fn discover(&self, Parameters(i): Parameters<DiscoverInput>) -> Result<CallToolResult, McpError> {
+        let max = i.max_bytes.unwrap_or(400_000).clamp(1_000, 2_000_000) as usize;
+        match self.cli.run_json(&cli::discover_args()).await {
+            Ok(v) => {
+                let text = serde_json::to_string(&v).unwrap_or_default();
+                if text.len() > max { ok_json(json!({"truncated": true, "max_bytes": max, "bytes": text.len(), "preview": &text[..text.floor_char_boundary(max)]})) }
+                else { ok_json(v) }
+            }
+            Err(e) => Ok(tool_error(e)),
+        }
+    }
+
     async fn run_civitai(&self, args: Vec<std::ffi::OsString>) -> Result<Value> {
         let resolved = civitai::resolve_civitai(&self.state.data_dir)?;
         let mut cmd = tokio::process::Command::new(&resolved.program);
+        if let Some(k) = cli::civitai_api_key() { cmd.env("CIVITAI_API_KEY", k); }
         cmd.args(&args).env("CIVITAI_NO_UPDATE_CHECK", "1").env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         let out = cmd.output().await?;

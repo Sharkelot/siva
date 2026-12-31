@@ -38,6 +38,40 @@ impl ComfyCli {
         Ok(out.stdout)
     }
 
+    /// Run without `--json`, returning stdout regardless of exit code
+    /// (`cloud status` exits 1 when signed out, envelope still on stdout).
+    pub async fn run_text_loose(&self, args: &[String]) -> Result<String> {
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let out = cmd.output().await.with_context(|| format!("failed to run `{}`", self.bin))?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Run with a hard wall-clock cap, returning whatever stdout arrived
+    /// (even on timeout / nonzero exit). Used by `jobs watch`, whose
+    /// `--timeout` is per-event only and can otherwise hang forever.
+    pub async fn run_capped(&self, args: &[String], wall_secs: u64) -> (String, bool) {
+        use tokio::io::AsyncReadExt;
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let mut child = match cmd.spawn() { Ok(c) => c, Err(_) => return (String::new(), true) };
+        let Some(mut stdout) = child.stdout.take() else { return (String::new(), true) };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wall_secs.max(1));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline { let _ = child.kill().await; return (String::from_utf8_lossy(&buf).into_owned(), true); }
+            match tokio::time::timeout(deadline - now, stdout.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                _ => { let _ = child.kill().await; return (String::from_utf8_lossy(&buf).into_owned(), true); }
+            }
+        }
+        let _ = child.wait().await;
+        (String::from_utf8_lossy(&buf).into_owned(), false)
+    }
+
     async fn exec(&self, args: &[String]) -> Result<ExecOut> {
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -214,6 +248,122 @@ pub fn models_search_args(query: Option<&str>, folder: Option<&str>, limit: Opti
     if let Some(l) = limit { a.extend(["--limit".into(), l.to_string()]); }
     a
 }
+// ---------- layer 2: auth / models / health / watch / render / nodes / cloud ----------
+
+/// `~/.config/comfy-cli/secrets.json` — the one place a key lives.
+pub fn secrets_file() -> std::path::PathBuf {
+    std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/comfy-cli/secrets.json"))
+        .unwrap_or_else(|| Path::new(".config/comfy-cli/secrets.json").to_path_buf())
+}
+/// Read `providers.<provider>.key` from a secrets file (format written by
+/// `comfy auth set`: {"providers": {"huggingface": {"key": ..., ...}}}).
+pub fn read_stored_key_at(path: &Path, provider: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("providers")?.get(provider)?.get("key")?.as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned)
+}
+pub fn stored_key(provider: &str) -> Option<String> { read_stored_key_at(&secrets_file(), provider) }
+/// Resolution order for Civitai: env first, then `comfy auth`.
+pub fn civitai_api_key() -> Option<String> {
+    std::env::var("CIVITAI_API_KEY").ok().filter(|k| !k.trim().is_empty()).or_else(|| stored_key("civitai"))
+}
+/// Resolution order for HuggingFace: per-call arg, env, then `comfy auth`.
+pub fn hf_token(arg: Option<&str>) -> Option<String> {
+    arg.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned)
+        .or_else(|| std::env::var("HF_TOKEN").ok().filter(|k| !k.trim().is_empty()))
+        .or_else(|| stored_key("huggingface"))
+}
+
+pub fn auth_args(action: &str, provider: Option<&str>, key: Option<&str>) -> Vec<String> {
+    match action {
+        "set" => vec!["auth".into(), "set".into(), provider.unwrap_or_default().into(), "--key".into(), key.unwrap_or_default().into()],
+        "remove" => vec!["auth".into(), "remove".into(), provider.unwrap_or_default().into()],
+        _ => vec!["auth".into(), "list".into()],
+    }
+}
+pub fn models_list_folders_args() -> Vec<String> { vec!["models".into(), "list-folders".into()] }
+pub fn models_list_folder_args(folder: &str) -> Vec<String> { vec!["models".into(), "list-folder".into(), folder.into()] }
+pub fn model_downloads_args() -> Vec<String> { vec!["model".into(), "downloads".into()] }
+pub fn model_download_status_args(id: &str) -> Vec<String> { vec!["model".into(), "download-status".into(), id.into()] }
+pub fn model_download_cancel_args(id: &str) -> Vec<String> { vec!["model".into(), "download-cancel".into(), id.into()] }
+pub fn model_remove_args(names: &[String], confirm: bool) -> Vec<String> {
+    let mut a = vec!["model".into(), "remove".into(), "--model-names".into(), names.join(" ")];
+    if confirm { a.push("--confirm".into()); }
+    a
+}
+pub fn knowledge_status_args() -> Vec<String> { vec!["knowledge".into(), "status".into()] }
+/// `--json-stream` first: NDJSON events, final line is the envelope.
+pub fn job_watch_args(prompt_id: &str, timeout: u32) -> Vec<String> {
+    vec!["--json-stream".into(), "jobs".into(), "watch".into(), prompt_id.into(), "--timeout".into(), timeout.to_string(), "--where".into(), "local".into()]
+}
+pub fn quick_render_args(prompt: &str, wait: bool, timeout: Option<u32>) -> Vec<String> {
+    let mut a = vec!["run".into(), "--prompt".into(), prompt.into()];
+    if wait { a.push("--wait".into()); }
+    if let Some(t) = timeout { a.extend(["--timeout".into(), t.to_string()]); }
+    a.extend(["--where".into(), "local".into()]);
+    a
+}
+pub fn preview_args(file: &str, out: Option<&str>, width: Option<u32>, grid: Option<&str>) -> Vec<String> {
+    let mut a = vec!["preview".into(), file.into()];
+    if let Some(o) = out { a.extend(["-o".into(), o.into()]); }
+    if let Some(w) = width { a.extend(["--width".into(), w.to_string()]); }
+    if let Some(g) = grid { a.extend(["--grid".into(), g.into()]); }
+    a
+}
+pub fn node_show_args(state: &str) -> Vec<String> { vec!["node".into(), "show".into(), state.into()] }
+pub fn node_mutate_args(action: &str, nodes: &[String]) -> Vec<String> {
+    let mut a = vec!["node".into(), action.into()];
+    a.extend(nodes.iter().cloned());
+    a
+}
+pub fn node_save_snapshot_args(output: Option<&str>) -> Vec<String> {
+    let mut a = vec!["node".into(), "save-snapshot".into()];
+    if let Some(o) = output { a.extend(["--output".into(), o.into()]); }
+    a
+}
+pub fn node_restore_snapshot_args(path: &str) -> Vec<String> { vec!["node".into(), "restore-snapshot".into(), path.into()] }
+pub fn cloud_args(action: &str) -> Vec<String> { vec!["cloud".into(), action.into()] }
+pub fn discover_args() -> Vec<String> { vec!["discover".into()] }
+
+/// Last line that parses as JSON (e.g. `comfy outdated` prints warnings to
+/// stdout before the envelope).
+pub fn parse_last_json(text: &str) -> Option<Value> {
+    text.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+}
+
+/// Parse `comfy node show <state>` text rows:
+/// `[    ENABLED    ]  Display Name   pack-id   (author: X   ) [1.2.3]`
+/// Returns capped rows; non-row header lines are skipped.
+pub fn parse_node_show(text: &str, limit: usize) -> Value {
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('[') || !line.contains(']') { continue; }
+        let Some(end) = line.find(']') else { continue };
+        let state = line[1..end].trim().to_owned();
+        let rest = line[end + 1..].trim();
+        if rest.is_empty() { continue; }
+        total += 1;
+        if rows.len() >= limit { continue; }
+        let (body, version) = match rest.rfind(" [") {
+            Some(i) if rest.ends_with(']') => (&rest[..i], rest[i + 2..rest.len() - 1].to_owned()),
+            _ => (rest, String::new()),
+        };
+        let (head, author) = match body.find("(author:") {
+            Some(i) => (&body[..i], body[i + "(author:".len()..].trim().trim_end_matches(')').trim().to_owned()),
+            None => (body, String::new()),
+        };
+        let head = head.trim();
+        let (name, id) = match head.rfind(char::is_whitespace) {
+            Some(i) => (head[..i].trim().to_owned(), head[i..].trim().to_owned()),
+            None => (String::new(), head.to_owned()),
+        };
+        rows.push(json!({"state": state, "name": name, "id": id, "author": author, "version": version}));
+    }
+    json!({"rows": rows, "shown": rows.len(), "total": total, "truncated": total > rows.len()})
+}
+
 pub fn object_info_args(class: Option<&str>) -> Vec<String> {
     // Direct HTTP is used for object_info in mcp.rs; this builder is kept for
     // the `comfy nodes show` fallback path (single class only).
@@ -319,6 +469,46 @@ mod tests {
         assert_eq!(resolve_alias(&info, "load checkpoint")["matched_via"], "display_name"); // display beats alias
         assert_eq!(resolve_alias(&info, "ckpt")["matched_via"], "search_aliases");
         assert_eq!(resolve_alias(&info, "nope")["class"], Value::Null);
+    }
+    #[test]
+    fn layer2_builders() {
+        assert_eq!(auth_args("set", Some("huggingface"), Some("k")), vec!["auth", "set", "huggingface", "--key", "k"]);
+        assert_eq!(auth_args("list", None, None), vec!["auth", "list"]);
+        assert_eq!(models_list_folder_args("checkpoints"), vec!["models", "list-folder", "checkpoints"]);
+        assert_eq!(model_remove_args(&["a.safetensors".into(), "b.safetensors".into()], true), vec!["model", "remove", "--model-names", "a.safetensors b.safetensors", "--confirm"]);
+        assert_eq!(job_watch_args("pid", 30)[0], "--json-stream");
+        assert!(quick_render_args("a cat", false, None).contains(&"--prompt".to_owned()));
+        assert_eq!(preview_args("x.png", None, Some(480), None), vec!["preview", "x.png", "--width", "480"]);
+        assert_eq!(cloud_args("whoami"), vec!["cloud", "whoami"]);
+        assert_eq!(node_mutate_args("install", &["gguf".into()]), vec!["node", "install", "gguf"]);
+    }
+    #[test]
+    fn layer2_parsers() {
+        let text = "Warning: license\n{\"ok\": true, \"data\": {\"core\": {}}}";
+        assert_eq!(parse_last_json(text).unwrap()["ok"], true);
+        assert!(parse_last_json("no json").is_none());
+        let rows = parse_node_show("Execute from: /x\n[    ENABLED    ]  ComfyUI GGUF (molbal's fork)  comfyui-gguf-reboot  (author: molbal   ) [nightly]\n[ NOT INSTALLED ]  Foo Bar  foo-bar  (author: Unclaimed   ) [1.0.0]", 10);
+        assert_eq!(rows["total"], 2);
+        assert_eq!(rows["rows"][0]["id"], "comfyui-gguf-reboot");
+        assert_eq!(rows["rows"][0]["state"], "ENABLED");
+        assert_eq!(rows["rows"][0]["version"], "nightly");
+        let capped = parse_node_show("[ ENABLED ] A a (author: X) [1]\n[ ENABLED ] B b (author: Y) [2]", 1);
+        assert_eq!(capped["shown"], 1);
+        assert_eq!(capped["truncated"], true);
+    }
+    #[test]
+    fn stored_key_reads_secrets_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("secrets.json");
+        std::fs::write(&p, r#"{"providers": {"huggingface": {"key": "HF-1", "updated_at": "x"}, "civitai": {"key": "CV-2"}}}"#).unwrap();
+        assert_eq!(read_stored_key_at(&p, "huggingface").as_deref(), Some("HF-1"));
+        assert_eq!(read_stored_key_at(&p, "civitai").as_deref(), Some("CV-2"));
+        assert_eq!(read_stored_key_at(&p, "nope"), None);
+    }
+    #[test]
+    fn hf_token_arg_wins() {
+        assert_eq!(hf_token(Some("ARG")).as_deref(), Some("ARG"));
+        assert_eq!(hf_token(Some("  ")), hf_token(None)); // blank arg falls through
     }
     #[test]
     fn misc_builders() {

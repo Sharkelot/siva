@@ -66,7 +66,7 @@ systemctl --user enable --now comfy-unified.service
    `hf_download_model` → verify with `list_local_models` / `object_info`.
 4. `run_workflow` (wait=false) → `job(action=wait)` → `fetch_outputs`.
 
-## Tools (43)
+## Tools (52)
 
 Server/core: `server_info`, `launch_comfyui`, `run_workflow`, `job`,
 `fetch_outputs`, `system_stats`, `free_vram`, `get_logs`, `upload_file`.
@@ -101,14 +101,27 @@ lands in `~/ComfyUI-Shared/models/<folder>`; verified via
 `/object_info/<Loader>`), `troubleshoot` (queue + system_stats +
 object_info expected-node diff).
 
+Layer 2: `auth_keys` (`comfy auth list|set|remove`; the only place a key
+lives), `model_library` (folders / folder listing / downloads /
+status / cancel / confirmed remove — `model list` is a table, not JSON),
+`health_check` (`outdated` + `knowledge status`), `job_watch`
+(`--json-stream` events, capped), `quick_render` (`comfy run --prompt`,
+bundled default) + `preview`, `node_ops` (text rows parsed; mutations
+owner-gated by `confirm`, restart required), `cloud_status`
+(whoami/status/logout, read-only), `discover` (full CLI surface, capped).
+
 ## API keys
 
 Both binaries take the same keys, no restart needed:
 
 | Key | Where | Effect |
 |---|---|---|
-| `HF_TOKEN` (or `token` argument) | env, or per-call | HuggingFace `Authorization: Bearer`. Without it gated repos return 401 naming the token; with a valid token they return 403 until the repo licence is accepted on the account. |
-| `CIVITAI_API_KEY` | env only | Passed through to the vendored Civitai CLI. Without it, `models search` still works (public, no auth); `download`/`plan` show `auth: required` until set. |
+| `HF_TOKEN` (or `token` argument) | per-call arg, then env, then `comfy auth` (`huggingface`) | HuggingFace `Authorization: Bearer`. Without it gated repos return 401 naming the token; with a valid token they return 403 until the repo licence is accepted on the account. |
+| `CIVITAI_API_KEY` | env, then `comfy auth` (`civitai`) | Passed through to the vendored Civitai CLI. Without it, `models search` still works (public, no auth); `download`/`plan` show `auth: required` until set. |
+
+`auth_keys` (`comfy auth`) writes `~/.config/comfy-cli/secrets.json` — the
+only place a key should live. The CLI redacts keys as `***`; the tools
+never echo them back.
 
 HF search works with no key. Set the keys once in the server's environment:
 
