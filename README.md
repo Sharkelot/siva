@@ -1,9 +1,14 @@
 # SIVA — ComfyUI MCP
 
-One Rust MCP server for ComfyUI. **SIVA** (Shared Inference & Visual Automation)
-gives any MCP client one headless entry point: run workflows, search Civitai and
-HuggingFace, download models, inspect nodes, and troubleshoot — no GUI, no tray,
-no panel. Only the ComfyUI backend on `:8188` needs to be up.
+One MCP server for ComfyUI, in two identical faces. **SIVA** (Shared Inference
+& Visual Automation) gives any MCP client one headless entry point: run
+workflows, search Civitai and HuggingFace, download models, inspect nodes, and
+troubleshoot — no GUI, no tray, no panel. Only the ComfyUI backend on `:8188`
+needs to be up.
+
+The **Blood** port (`blood/`) is the default — same 52 tools, 773 KB binary,
+1.5 s clean build. The **Rust** build (`src/`) is the reference. See
+`docs/blood-comparison.md` for the measured numbers and the one-line switch.
 
 It consolidates two proven faces into one binary:
 
@@ -16,12 +21,20 @@ Neither is vendored here (only `vendor/civitai/civitai.exe` + its LICENSE are).
 
 ## Install (60 seconds)
 
-Prerequisites: Rust (1.101+), `comfy` CLI 1.18, a running ComfyUI backend on
-`:8188`, and `wine` (optional, for the vendored Civitai CLI).
+Prerequisites: Blood (`~/.blood/toolchains/v0.0.28/blood`) or Rust (1.101+),
+`comfy` CLI 1.18, a running ComfyUI backend on `:8188`, and `wine` (optional,
+for the vendored Civitai CLI).
 
 ```sh
 git clone https://github.com/Sharkelot/siva.git
 cd siva
+cd blood && ~/.blood/toolchains/v0.0.28/blood check && ~/.blood/toolchains/v0.0.28/blood test
+~/.blood/toolchains/v0.0.28/blood build -o siva
+```
+
+Rust reference, same tools:
+
+```sh
 cargo build --release --locked
 cargo test --locked
 ```
@@ -32,7 +45,7 @@ Then point your MCP client at the binary:
 {
   "mcpServers": {
     "siva": {
-      "command": "/path/to/siva/target/release/comfy-unified",
+      "command": "/path/to/siva/blood/siva",
       "env": {
         "COMFY_LOCAL_URL": "http://127.0.0.1:8188",
         "COMFY_WHERE": "local"
@@ -45,7 +58,7 @@ Then point your MCP client at the binary:
 Or run it as a service:
 
 ```sh
-./target/release/comfy-unified --http --bind 127.0.0.1:8765
+./blood/siva --http --bind 127.0.0.1:8765
 # curl http://127.0.0.1:8765/health
 ```
 
