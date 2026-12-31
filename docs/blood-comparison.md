@@ -38,6 +38,15 @@ blood build -o siva   # gitignored; /siva in blood/.gitignore
 | `server_info` live | comfyui 0.50.0, queue present | comfyui 0.50.0, queue present |
 | Hermes | `hermes -p research-goblin mcp test comfy-unified`: ✓ Connected, 52 tools (re-verify) | same, on `blood/siva`: ✓ Connected (592 ms), 43 tools (pre layer 2) |
 
+**Decision (2026-12-31): Blood is the default.** Every Hermes profile
+(`research-goblin`, `goblin-nsfw`, `goblin-3d`, `tcg-goblin`) and the
+`comfy-unified.service` HTTP unit now point at `blood/siva` — verified with
+`hermes -p <profile> mcp test comfy-unified` → 52 tools discovered on all four,
+and `/health` → `siva 0.1.0` on :8765. The Rust binary stays as the reference
+for rebuilds and a one-line fallback; switch back with
+`sed` on the `command:` line (or `ExecStart`) in each profile's `config.yaml`
+and `~/.config/systemd/user/comfy-unified.service`, then restart the service.
+
 Both numbers are real: Blood's win is cold start, not warm check — a warm
 `cargo check` (0.08 s) is in the same league as Blood's incremental check.
 RAM was measured once each (VmRSS after `initialize`); treat it as indicative,
