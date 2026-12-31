@@ -1,0 +1,107 @@
+/// HuggingFace hub: search via the hub API, download by resolve URL into the
+/// ComfyUI-Shared model tree, then verify visibility via `/object_info/<Loader>`.
+/// Blood core has no TLS, so both go through the system `curl` (failures name
+/// the HTTP status; a gated repo reports 401 with the token to pass).
+/// Mirrors Rust `src/hf.rs`.
+namespace siva
+
+/// Search the hub API. `.None` on transport / non-2xx failure.
+pub fn hf_search(query: str, limit: u64) -> Option<std.json.Value> needs { std.sys.Process } {
+    let url: str = hf_search_url(query, limit)
+    let out: std.sys.Output = run_process("curl", ["-s", "-w", "\n%{http_code}", url].to_vec()) ?? return .None
+    let lines: Vec<str> = out.stdout.split("\n")
+    let code: u64 = std.num.parse_u64(lines.get_view(lines.len() - 1) ?? "") ?? 0
+    if code < 200 || code >= 300 { return .None }
+    // Body is everything before the last line (the status code).
+    let body: str = ""
+    for i in 0..lines.len() - 1 {
+        if i > 0 { body.push("\n") }
+        body.push(lines.get_view(i) ?? "")
+    }
+    .Some(std.json.Value.parse(body) catch { std.json.Bad { .. } => return .None })
+}
+
+/// Download `repo_id`+`file` or a full URL into `<models_root>/<folder>/`.
+/// Returns the outcome JSON (path, folder, loader, visible:false, bytes, url),
+/// or an error JSON `{"ok": false, "error": ...}` (401 names gating).
+pub fn hf_download(repo_id: Option<str>, file: Option<str>, url: Option<str>, revision: Option<str>, model_type: str, token: Option<str>, models_root: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs } {
+    if hf_download_url(repo_id, file, url, revision) is .Some(resolved) {
+        let folder: str = model_type_to_folder(model_type)
+        let filename: str = last_segment(resolved)
+        if filename.is_empty() || filename.contains("%") && !filename.contains(".") {
+            return json_err("cannot derive a filename from URL $resolved; pass file= or a plain URL")
+        }
+        if destination_path(models_root, folder, filename) is .Some(dest) {
+            let part: str = "$dest.part"
+            let _ = try std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "")
+            let args: Vec<str> = Vec.new<str>()
+            push_str(mut args, "-s")
+            push_str(mut args, "-L")
+            push_str(mut args, "-w")
+            push_str(mut args, "\n%{http_code}")
+            push_str(mut args, "-o")
+            push_str(mut args, part)
+            if token is .Some(t) && !t.trim().is_empty() {
+                push_str(mut args, "-H")
+                push_str(mut args, "Authorization: Bearer $t")
+            }
+            push_str(mut args, resolved)
+            let out: std.sys.Output = run_process("curl", args.view_of()) ?? return json_err("download failed: $resolved")
+            let lines: Vec<str> = out.stdout.split("\n")
+            let code: u64 = std.num.parse_u64(lines.get_view(lines.len() - 1) ?? "") ?? 0
+            if code < 200 || code >= 300 {
+                let _ = try std.sys.Fs.make_dir_all(std.path.parent(part) ?? "")
+                return json_err(describe_status(code, repo_id ?? resolved))
+            }
+            rename_file(part, dest)
+            let bytes: u64 = file_size(dest)
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("path", .Str { value: dest })
+            b.push("folder", .Str { value: folder.clone() })
+            b.push("loader", opt_str(folder_to_loader(folder)))
+            b.push("visible", .Bool { value: false })
+            b.push("bytes", std.json.Value.from_u64(bytes))
+            b.push("url", .Str { value: resolved })
+            return b.finish()
+        }
+        return json_err("unsafe filename in URL: $resolved")
+    }
+    json_err("repo_id or url is required")
+}
+
+priv fn last_segment(url: str) -> str {
+    let clean: str = (url.split("?").get_view(0) ?? url).to_owned()
+    let name: str = ""
+    for seg in clean.split("/") { name = seg.clone() }
+    name
+}
+
+/// Rename via Fs (no rename helper exposed in core: read + write + remove
+/// through open/close is overkill; use a tiny `mv` process instead).
+pub fn rename_file(from: str, to: str) needs { std.sys.Process } {
+    let _out: std.sys.Output = run_process("mv", [from.clone(), to.clone()].to_vec()) catch { std.sys.IoError { .. } => return (), std.sys.Nonzero { .. } => return () }
+    let _ = _out
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+}
+
+/// GET `/object_info/<Loader>` and check the filename appears in the JSON.
+/// Missing loader / offline server -> `visible: false` (not an error).
+pub fn verify_visible(base_url: str, loader: Option<str>, filename: str) -> bool needs { std.sys.Net } {
+    if loader is .Some(l) {
+        if http_get(base_url, "/object_info/$l") is .Some(r) {
+            if r.status >= 200 && r.status < 300 { return r.body.contains(filename) }
+        }
+    }
+    false
+}
+
+test "hf search url 401 shape" {
+    assert hf_search_url("gated", 5) == "https://huggingface.co/api/models?limit=5&search=gated"
+    assert describe_status(401, "owner/gated").contains("gated")
+    assert describe_status(401, "owner/gated").contains("HF_TOKEN")
+}

@@ -1,0 +1,211 @@
+/// Shared state: base URL, model roots, Civitai download jobs.
+/// Jobs are JSON files in `<data_dir>/jobs/<uuid>.json` (no shared mutable
+/// state to guard: the file IS the store). `civitai_download` writes a
+/// `queued` job, runs the child synchronously, updates the file, and returns
+/// the queued snapshot — poll `civitai_download_status` for the outcome.
+/// Mirrors Rust `src/state.rs` (which kept jobs in an RwLock<HashMap>).
+namespace siva
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMFY_UNIFIED_DATA") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        return std.path.join(h, ".local/share/comfy-unified")
+    }
+    ".comfy-unified"
+}
+
+pub fn models_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMFY_MODELS_DIR") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        return std.path.join(h, "ComfyUI-Shared/models")
+    }
+    "models"
+}
+
+pub fn comfy_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<ComfyCandidate> = discover_roots()
+    if roots.get_view(0) is .Some(c) { return .Some(c.path.clone()) }
+    .None
+}
+
+/// RFC 4122 v4 UUID from wall-clock-seeded random bytes (hex via std.enc).
+pub fn new_uuid() -> str needs { std.sys.Clock } {
+    let seed: u64 = std.time.wall_ns().to_u64()
+    let bytes: Vec<u8> = std.rand.stream_bytes(seed, 16)
+    let hex: str = std.enc.hex_str(bytes.view_of())
+    let variant: u64 = ((std.num.parse_u64(hex[16..18]) ?? 0) & 15) | 8
+    let variant_ch: str = std.text.from_utf8_slice([if variant < 10 { 48 + variant.to_u8() } else { 87 + variant.to_u8() }]) ?? "8"
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-$variant_ch${hex[17..20]}-${hex[20..32]}"
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }))
+}
+
+pub fn job_path(data: str, id: str) -> str {
+    std.path.join(std.path.join(data, "jobs"), "$id.json")
+}
+
+pub fn write_job(data: str, job: std.json.Value) -> () needs { std.sys.Fs } {
+    if job.get_view("id") is .Some(idv) {
+        match idv {
+            .Str { value: id } => {
+                let _ = try std.sys.Fs.make_dir_all(std.path.join(data, "jobs"))
+                let _ = try std.sys.write_text(job_path(data, id), job.encode())
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn read_job(data: str, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(job_path(data, id)) ?? ""
+    if text.is_empty() { return .None }
+    .Some(std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None })
+}
+
+pub fn list_jobs(data: str, limit: u64) -> std.json.Value needs { std.sys.Fs } {
+    let dir: str = std.path.join(data, "jobs")
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>()
+    let items = std.buf.new<std.json.Value>()
+    let count: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        if count >= limit { break }
+        let id: str = e.name[0..e.name.len() - 6]
+        if read_job(data, id) is .Some(job) {
+            items.push(job)
+            count += 1
+        }
+    }
+    .List { items: items }
+}
+
+pub fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(view) {
+        match view {
+            .Str { value: s } => .Some(s.clone()),
+            _ => .None,
+        }
+    } else { .None }
+}
+
+pub fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(view) {
+        match view {
+            .Number { value: n } => .Some(std.num.parse_u64(n.text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }),
+            _ => .None,
+        }
+    } else { .None }
+}
+
+/// Start a download; returns the queued job snapshot immediately (UUID
+/// first, bytes later). The child runs synchronously before returning.
+pub fn start_download(data: str, req: DownloadRequest) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if validate_download_req(req) is .Some(e) { return json_err(e) }
+    let id: str = new_uuid()
+    let label: str = if req.version_id is .Some(v) { "version:$v" } else if req.model_id is .Some(m) { "model:$m" } else { "unknown" }
+    let root: Option<str> = comfy_root()
+    let target: Option<str> = if req.target_dir is .Some(t) { .Some(t.clone()) } else { root }
+    let now: str = now_iso()
+    let job: std.json.ObjectBuilder = std.json.object()
+    job.push("id", .Str { value: id.clone() })
+    job.push("status", .Str { value: "queued" })
+    job.push("model_label", .Str { value: label })
+    job.push("target", opt_str(target))
+    job.push("created_at", .Str { value: now.clone() })
+    job.push("updated_at", .Str { value: now })
+    job.push("exit_code", .Null)
+    job.push("stdout", .Str { value: "" })
+    job.push("stderr", .Str { value: "" })
+    job.push("error", .Null)
+    let queued: std.json.Value = job.finish()
+    write_job(data, queued)
+    // Run synchronously; the queued snapshot is the return value.
+    let _ = run_download_child(data, id, req, root)
+    queued
+}
+
+priv fn run_download_child(data: str, id: str, req: DownloadRequest, root: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job: Option<std.json.Value> = read_job(data, id)
+    if job is .None { return () }
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(data, "jobs"))
+    let args: Option<Vec<str>> = build_download_args(req, root)
+    if args is .None {
+        update_job_status(data, id, "failed", .Some("invalid download arguments"), .None, "", "")
+        return ()
+    }
+    let resolved: ResolvedProgram = resolve_civitai(data)
+    let out: std.sys.Output = run_process(resolved.program, args ?? Vec.new<str>()) catch {
+        std.sys.IoError { .. } => {
+            update_job_status(data, id, "failed", .Some("failed to start Civitai CLI at ${resolved.program}"), .None, "", "")
+            return ()
+        },
+        std.sys.Nonzero { .. } => {
+            update_job_status(data, id, "failed", .Some("civitai exited nonzero"), .None, "", "")
+            return ()
+        },
+    }
+    let ok: bool = match out.status {
+        .Code { code: c } => c == 0,
+        _ => false,
+    }
+    update_job_status(data, id, if ok { "completed" } else { "failed" }, .None, .None, out.stdout, out.stderr)
+}
+
+pub fn update_job_status(data: str, id: str, status: str, error: Option<str>, exit_code: Option<u64>, stdout: str, stderr: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if read_job(data, id) is .Some(job) {
+        // Rebuild preserving id/label/target/timestamps, replacing status fields.
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("id", .Str { value: id.clone() })
+        b.push("status", .Str { value: status.clone() })
+        b.push("model_label", .Str { value: str_field(job, "model_label") ?? "unknown" })
+        b.push("target", job.get("target") ?? .Null)
+        b.push("created_at", .Str { value: str_field(job, "created_at") ?? "" })
+        b.push("updated_at", .Str { value: now_iso() })
+        b.push("exit_code", if exit_code is .Some(c) { std.json.Value.from_u64(c) } else { .Null })
+        b.push("stdout", .Str { value: stdout.clone() })
+        b.push("stderr", .Str { value: stderr.clone() })
+        b.push("error", if error is .Some(e) { .Str { value: e.clone() } } else { .Null })
+        write_job(data, b.finish())
+    }
+}
+
+pub fn cancel_job(data: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    if read_job(data, id) is .Some(job) {
+        if str_field(job, "status") is .Some(s) && (s == "queued" || s == "running") {
+            update_job_status(data, id, "cancelled", .None, .None, "", "")
+            return read_job(data, id) ?? json_err("download job not found: $id")
+        }
+        return job
+    }
+    json_err("download job not found: $id")
+}
+
+test "uuid v4 shape" {
+    provide { std.sys.Clock.Live } {
+        let id: str = new_uuid()
+        assert id.len() == 36
+        assert id[8..9] == "-"
+        assert id[13..14] == "-"
+        assert id[14..15] == "4"
+    }
+}
+
+test "job file roundtrip" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let data: str = "/data"
+        let _ = try std.sys.Fs.make_dir_all(data)
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("id", .Str { value: "test-id" })
+        b.push("status", .Str { value: "queued" })
+        write_job(data, b.finish())
+        let got: std.json.Value = read_job(data, "test-id") ?? .Null
+        assert str_field(got, "status") == .Some("queued")
+        assert read_job(data, "missing") == .None
+    }
+}

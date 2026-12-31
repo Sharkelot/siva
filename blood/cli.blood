@@ -1,0 +1,401 @@
+/// `comfy` CLI wrapper. Every command goes through `comfy --json <...>`
+/// (envelope/1 on stdout) except `launch`, which prints plain text.
+/// Builders are pure and unit-tested; runners only execute them.
+/// Mirrors Rust `src/cli.rs`.
+namespace siva
+
+/// Vec<str> push that clones a borrowed string (Vec.push takes `move`).
+pub fn push_str(mut a: Vec<str>, s: str) {
+    a.push(s.clone())
+}
+
+pub fn comfy_bin() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMFY_BIN") is .Some(v) {
+        if !v.trim().is_empty() { return v }
+    }
+    "comfy"
+}
+
+/// Run `prog args` capturing stdout/stderr. Nonzero exit is a failure here;
+/// callers that want the raw exit use `run_process_status`.
+pub fn run_process(prog: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run(cmd)?
+}
+
+/// `comfy --json <args>`: parse the envelope. `ok: false` folds into a
+/// synthetic `{"ok": false, "error": ...}` Value so tools have one shape.
+pub fn run_json(bin: str, args: [str]) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let full: Vec<str> = Vec.new<str>()
+    push_str(mut full, "--json")
+    for a in args { push_str(mut full, a) }
+    let out: std.sys.Output = run_process(bin, full.view_of())?
+    let v: std.json.Value = std.json.Value.parse(out.stdout) ?? json_err("comfy returned non-JSON: ${out.stdout}")
+    if bool_field(v, "ok") == .Some(false) {
+        let err: std.json.Value = v.get("error") ?? .Null
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("ok", .Bool { value: false })
+        b.push("error", err)
+        return b.finish()
+    }
+    v
+}
+
+pub fn json_err(msg: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("ok", .Bool { value: false })
+    b.push("error", .Str { value: msg.clone() })
+    b.finish()
+}
+
+/// Bool member of a JSON object, if present and a bool.
+pub fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(view) {
+        match view {
+            .Bool { value: b } => .Some(b),
+            _ => .None,
+        }
+    } else { .None }
+}
+
+pub fn list_len(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(view) {
+        match view {
+            .List { items } => .Some(items.len()),
+            _ => .None,
+        }
+    } else { .None }
+}
+
+/// String form of a JSON value for `--param` / set-slot: strings raw, else encoded.
+pub fn value_to_cli(v: std.json.Value) -> str {
+    match v {
+        .Str { value: s } => s.clone(),
+        _ => v.encode(),
+    }
+}
+
+// ---------- pure arg builders ----------
+
+/// `comfy launch --background -- --port 8188` (+ caller extras after `--`).
+/// The `--` separator is what makes `--port` a ComfyUI extra arg, not a
+/// `comfy launch` option.
+pub fn launch_args(extra_args: [str]) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "launch")
+    push_str(mut a, "--background")
+    push_str(mut a, "--")
+    push_str(mut a, "--port")
+    push_str(mut a, "8188")
+    for e in extra_args { push_str(mut a, e) }
+    a
+}
+
+pub fn run_workflow_args(workflow: str, wait: bool, timeout: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "run")
+    push_str(mut a, "--workflow")
+    push_str(mut a, workflow)
+    if wait { push_str(mut a, "--wait") }
+    if timeout is .Some(t) {
+        push_str(mut a, "--timeout")
+        push_str(mut a, "$t")
+    }
+    push_str(mut a, "--where")
+    push_str(mut a, "local")
+    a
+}
+
+pub fn job_args(action: str, prompt_id: Option<str>, timeout: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "jobs")
+    match action {
+        "status" => {
+            push_str(mut a, "status")
+            push_str(mut a, prompt_id ?? "")
+        },
+        "wait" => {
+            push_str(mut a, "wait")
+            if prompt_id is .Some(id) { push_str(mut a, id) }
+            if timeout is .Some(t) {
+                push_str(mut a, "--timeout")
+                push_str(mut a, "$t")
+            }
+        },
+        "cancel" => {
+            push_str(mut a, "cancel")
+            push_str(mut a, prompt_id ?? "")
+        },
+        _ => push_str(mut a, "ls"),
+    }
+    a
+}
+
+pub fn fetch_outputs_args(prompt_id: str, out_dir: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "download")
+    push_str(mut a, prompt_id)
+    if out_dir is .Some(d) {
+        push_str(mut a, "--out-dir")
+        push_str(mut a, d)
+    }
+    a
+}
+
+pub fn templates_ls_args(query: Option<str>, kind: Option<str>, limit: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "templates")
+    push_str(mut a, "ls")
+    if query is .Some(q) && !q.trim().is_empty() {
+        push_str(mut a, "--name")
+        push_str(mut a, q)
+    }
+    if kind is .Some(k) && !k.trim().is_empty() {
+        push_str(mut a, "--type")
+        push_str(mut a, k)
+    }
+    if limit is .Some(l) {
+        push_str(mut a, "--limit")
+        push_str(mut a, "$l")
+    }
+    a
+}
+
+pub fn run_template_args(name: str, params: [(str, std.json.Value)], allow_spend: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "run-template")
+    push_str(mut a, name)
+    for (k, v) in params {
+        push_str(mut a, "--param")
+        push_str(mut a, "$k=${value_to_cli(v)}")
+    }
+    if allow_spend { push_str(mut a, "--allow-spend") }
+    a
+}
+
+pub fn nodes_args(action: str, name: Option<str>, query: Option<str>, limit: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    match action {
+        "show" => {
+            push_str(mut a, "show")
+            push_str(mut a, name ?? "")
+        },
+        "search" => {
+            push_str(mut a, "search")
+            push_str(mut a, query ?? "")
+            if limit is .Some(l) {
+                push_str(mut a, "--limit")
+                push_str(mut a, "$l")
+            }
+        },
+        _ => {
+            push_str(mut a, "ls")
+            if query is .Some(q) && !q.trim().is_empty() {
+                push_str(mut a, "--category")
+                push_str(mut a, q)
+            }
+            if limit is .Some(l) {
+                push_str(mut a, "--limit")
+                push_str(mut a, "$l")
+            }
+        },
+    }
+    a
+}
+
+pub fn workflow_slots_args(file: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "workflow")
+    push_str(mut a, "slots")
+    push_str(mut a, file)
+    a
+}
+
+/// In-place edit: deliberately NO `--stdout`. The file on disk is the result.
+pub fn set_slot_args(file: str, edits: [(str, std.json.Value)]) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "workflow")
+    push_str(mut a, "set-slot")
+    push_str(mut a, file)
+    for (addr, v) in edits { push_str(mut a, "$addr=${value_to_cli(v)}") }
+    a
+}
+
+pub fn vary_args(file: str, count: u64, slot: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "workflow")
+    push_str(mut a, "vary")
+    push_str(mut a, file)
+    push_str(mut a, "--count")
+    push_str(mut a, "$count")
+    if slot is .Some(s) {
+        push_str(mut a, "--slot")
+        push_str(mut a, s)
+    }
+    a
+}
+
+pub fn validate_args(file: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "workflow")
+    push_str(mut a, "validate")
+    push_str(mut a, "--workflow")
+    push_str(mut a, file)
+    a
+}
+
+pub fn free_args(unload: bool, free_memory: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "free")
+    if !unload { push_str(mut a, "--no-unload-models") }
+    if free_memory { push_str(mut a, "--free-memory") }
+    a
+}
+
+pub fn logs_args(tail: u64, port: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "logs")
+    push_str(mut a, "--tail")
+    push_str(mut a, "$tail")
+    if port is .Some(p) {
+        push_str(mut a, "--port")
+        push_str(mut a, "$p")
+    }
+    a
+}
+
+pub fn upload_args(paths: [str], overwrite: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "upload")
+    for p in paths { push_str(mut a, p) }
+    if overwrite { push_str(mut a, "--overwrite") }
+    a
+}
+
+pub fn download_model_args(url: str, relative_path: Option<str>, filename: Option<str>, background: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "model")
+    push_str(mut a, "download")
+    push_str(mut a, "--url")
+    push_str(mut a, url)
+    if relative_path is .Some(r) {
+        push_str(mut a, "--relative-path")
+        push_str(mut a, r)
+    }
+    if filename is .Some(f) {
+        push_str(mut a, "--filename")
+        push_str(mut a, f)
+    }
+    if background { push_str(mut a, "--background") }
+    a
+}
+
+pub fn models_search_args(query: Option<str>, folder: Option<str>, limit: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "models")
+    push_str(mut a, "search")
+    push_str(mut a, "--where")
+    push_str(mut a, "local")
+    if query is .Some(q) && !q.trim().is_empty() {
+        push_str(mut a, "--text")
+        push_str(mut a, q)
+    }
+    if folder is .Some(f) && !f.trim().is_empty() {
+        push_str(mut a, "--type")
+        push_str(mut a, f)
+    }
+    if limit is .Some(l) {
+        push_str(mut a, "--limit")
+        push_str(mut a, "$l")
+    }
+    a
+}
+
+pub fn object_info_args(class: Option<str>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "show")
+    push_str(mut a, class ?? "")
+    a
+}
+
+/// Interpret a `templates check` envelope payload. Runnable iff the payload
+/// says so, or it lists no missing models. Used as the mandatory gate before
+/// `run_template`.
+pub fn is_runnable(payload: std.json.Value) -> bool {
+    if bool_field(payload, "runnable") is .Some(b) { return b }
+    if bool_field(payload, "ok") is .Some(b) {
+        if list_len(payload, "missing") is .Some(n) { return b && n == 0 }
+        return b
+    }
+    let missing: u64 = list_len(payload, "missing") ?? 999
+    let present: u64 = list_len(payload, "present") ?? 0
+    missing == 0 && present > 0
+}
+
+pub fn slot_address_is_safe(addr: str) -> bool {
+    if addr.is_empty() || addr.starts_with("-") || addr.contains("\0") { return false }
+    for c in addr.chars() {
+        let u: u32 = c
+        if u < 32 { return false }
+    }
+    true
+}
+
+/// Write a workflow JSON file (creating parent dirs). `std.json.encode` is
+/// compact; Rust used pretty — either is valid API-format JSON.
+pub fn write_workflow_file(path: str, value: std.json.Value) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent(path) catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, value.encode())?
+}
+
+pub fn check_workflow_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return .None }
+    let _parsed: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(text)
+}
+
+test "launch args background 8188" {
+    assert launch_args([]) == ["launch", "--background", "--", "--port", "8188"].to_vec()
+    let a: Vec<str> = launch_args(["--listen", "127.0.0.1"])
+    assert (a.get_view(a.len() - 2) ?? "") == "--listen"
+    assert (a.get_view(a.len() - 1) ?? "") == "127.0.0.1"
+}
+
+test "run and job args" {
+    assert run_workflow_args("w.json", true, .Some(60)).contains("--wait")
+    assert job_args("status", .Some("abc"), .None) == ["jobs", "status", "abc"].to_vec()
+    assert job_args("queue", .None, .None) == ["jobs", "ls"].to_vec()
+    assert fetch_outputs_args("id", .Some("/out")) == ["download", "id", "--out-dir", "/out"].to_vec()
+}
+
+test "set-slot in place encodes" {
+    let a: Vec<str> = set_slot_args("wf.json", [("6.text", .Str { value: "a pony" }), ("3.seed", std.json.Value.from_u64(42))])
+    assert !a.contains("--stdout")
+    assert a.contains("6.text=a pony")
+    assert a.contains("3.seed=42")
+    assert slot_address_is_safe("6.text")
+    assert !slot_address_is_safe("-bad")
+}
+
+test "template runnable gate" {
+    assert is_runnable(std.json.Value.parse("{\"runnable\": true}") ?? .Null)
+    assert !is_runnable(std.json.Value.parse("{\"runnable\": false, \"missing\": [\"x.safetensors\"]}") ?? .Null)
+    assert is_runnable(std.json.Value.parse("{\"ok\": true, \"missing\": []}") ?? .Null)
+    assert !is_runnable(std.json.Value.parse("{\"ok\": true, \"missing\": [\"x\"]}") ?? .Null)
+    assert !is_runnable(std.json.Value.parse("{\"ok\": false}") ?? .Null)
+    let a: Vec<str> = run_template_args("image_flux", [("prompt", .Str { value: "hi" })], true)
+    assert a.contains("--allow-spend")
+    assert a.contains("prompt=hi")
+}
+
+test "misc arg builders" {
+    assert free_args(true, true).contains("--free-memory")
+    assert free_args(false, false).contains("--no-unload-models")
+    assert validate_args("w.json") == ["workflow", "validate", "--workflow", "w.json"].to_vec()
+    assert models_search_args(.Some("flux"), .Some("lora"), .Some(5)).contains("--type")
+}

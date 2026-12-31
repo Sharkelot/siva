@@ -1,0 +1,5 @@
+Package {
+    name: "siva"
+    version: "0.1.0"
+    entry: "siva.main"
+}

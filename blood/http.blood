@@ -1,0 +1,219 @@
+/// Minimal HTTP/1.1 client over `std.sys.Net` (plain `http://` only: the
+/// canonical backend is `http://127.0.0.1:8188`) and a one-request-per-
+/// connection server for `--http` (`/health` + `/mcp`). Rust used reqwest +
+/// axum/rmcp streamable-HTTP; Blood has no TLS in core, so HuggingFace
+/// goes through `curl` (see hf.blood).
+namespace siva
+
+pub const MAX_HTTP_BODY: u64 = 64 * 1024 * 1024
+
+/// `http://host:port` -> `(host, port)`. `.None` for other schemes / bad ports.
+pub fn parse_http_url(url: str) -> Option<(str, u16)> {
+    if !url.starts_with("http://") { return .None }
+    let rest: str = url[7..url.len()].clone()
+    let hostport: str = (rest.split("/").get_view(0) ?? "").to_owned()
+    let parts: Vec<str> = hostport.split(":")
+    if parts.len() == 2 {
+        if parts.get_view(0) is .Some(host) {
+            if parts.get_view(1) is .Some(ps) {
+                let pu: u64 = std.num.parse_u64(ps) ?? 0
+                if pu > 0 && pu <= 65535 { return .Some((host.to_owned(), pu.to_u16())) }
+            }
+        }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpResult { pub status: u64, pub body: str }
+
+/// Read until EOF (server must send `Connection: close`).
+pub fn read_all_fd(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Net.recv(fd, mut buf)? > 0 {
+        if buf.len() > MAX_HTTP_BODY { break }
+    }
+    buf.to_str() ?? ""
+}
+
+/// Decode `Transfer-Encoding: chunked` bodies; pass through otherwise.
+pub fn dechunk(body: str) -> str {
+    if !body.contains("Transfer-Encoding: chunked") { return body.clone() }
+    let start: u64 = body.find("\r\n\r\n") ?? 0
+    if start == 0 { return body.clone() }
+    let rest: str = body[start + 4..body.len()]
+    let out: str = ""
+    loop {
+        let end: u64 = rest.find("\r\n") ?? 0
+        if end == 0 { break }
+        let size: u64 = std.num.parse_u64(rest[0..end]) ?? 0
+        if size == 0 { break }
+        out.push(rest[end + 2..end + 2 + size])
+        rest = rest[end + 2 + size + 2..rest.len()]
+    }
+    out
+}
+
+/// GET `path` from `base`. Returns the raw body on any HTTP status (caller
+/// checks `status`); `.None` only when the URL is not plain http.
+pub fn http_get(base: str, path: str) -> Option<HttpResult> needs { std.sys.Net } {
+    if parse_http_url(base) is .Some((host, port)) {
+        let req: str = "GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+        return .Some(http_exchange(host, port, req))
+    }
+    .None
+}
+
+/// POST `path` with an optional JSON body (`""` = no body).
+pub fn http_post(base: str, path: str, body: str) -> Option<HttpResult> needs { std.sys.Net } {
+    if parse_http_url(base) is .Some((host, port)) {
+        let req: str = if body.is_empty() {
+            "POST $path HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "POST $path HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        }
+        return .Some(http_exchange(host, port, req))
+    }
+    .None
+}
+
+priv fn http_exchange(host: str, port: u16, request: str) -> HttpResult needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(host, port) ?? std.sys.SocketAddr.localhost(port)
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => return HttpResult { status: 0, body: "" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, request)
+    let raw: str = read_all_fd(fd) ?? ""
+    let status: u64 = parse_status(raw)
+    let head_end: u64 = raw.find("\r\n\r\n") ?? 0
+    if head_end == 0 { return HttpResult { status: status, body: "" } }
+    let body: str = dechunk(raw[head_end + 4..raw.len()].clone())
+    HttpResult { status: status, body: body }
+}
+
+pub fn parse_status(raw: str) -> u64 {
+    let first: str = (raw.split("\r\n").get_view(0) ?? "").to_owned()
+    let parts: Vec<str> = first.split(" ")
+    if parts.get_view(1) is .Some(ps) { return std.num.parse_u64(ps) ?? 0 }
+    0
+}
+
+/// GET a JSON value from the backend; `.None` on non-2xx or bad JSON.
+pub fn http_json(base: str, path: str) -> Option<std.json.Value> needs { std.sys.Net } {
+    if http_get(base, path) is .Some(r) {
+        if r.status >= 200 && r.status < 300 {
+            return .Some(std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return .None })
+        }
+    }
+    .None
+}
+
+/// POST a JSON value (or `.None` for empty body) to the backend.
+pub fn http_post_json(base: str, path: str, body: Option<std.json.Value>) -> Option<std.json.Value> needs { std.sys.Net } {
+    let text: str = if body is .Some(v) { v.encode() } else { "" }
+    if http_post(base, path, text) is .Some(r) {
+        if r.status >= 200 && r.status < 300 {
+            return .Some(std.json.Value.parse(r.body) catch { std.json.Bad { .. } => json_raw(r.body) })
+        }
+    }
+    .None
+}
+
+priv fn json_raw(text: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("raw", .Str { value: text.clone() })
+    b.finish()
+}
+
+// ---------- server ----------
+
+/// Serve `--http` on `bind` (e.g. `127.0.0.1:8765`): `/health` text, `/mcp`
+/// JSON-RPC, one request per connection. Blocks forever.
+pub fn serve_http(bind: str) needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse(bind) ?? std.sys.SocketAddr.localhost(8765)
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("siva listening on http://$bind/mcp")
+    let ctx: AppCtx = load_ctx()
+    while true {
+        let client: std.os.Fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let _ = try answer_client(ctx, move client)
+    }
+}
+
+/// Read one request: headers until CRLFCRLF, then exactly Content-Length bytes.
+pub fn read_request(client: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let head_end: u64 = 0
+    while head_end == 0 {
+        if std.sys.Net.recv(client, mut buf)? == 0 { return buf.to_str() ?? "" }
+        let text: str = buf.to_str() ?? ""
+        head_end = text.find("\r\n\r\n") ?? 0
+    }
+    let head: str = buf.to_str() ?? ""
+    let len: u64 = 0
+    for line in head[0..head_end].clone().split("\r\n") {
+        if line.starts_with("Content-Length:") {
+            len = std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+        }
+    }
+    let have: u64 = buf.len() - (head_end + 4)
+    while have < len {
+        if std.sys.Net.recv(client, mut buf)? == 0 { break }
+        have = buf.len() - (head_end + 4)
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn answer_client(ctx: AppCtx, move client: std.os.Fd) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let raw: str = read_request(client)?
+    let first: str = raw.split("\r\n").get(0) catch { std.NotFound { .. } => "" }
+    let parts: Vec<str> = first.split(" ")
+    if parts.len() < 2 { return () }
+    let method: str = parts[0]
+    let path: str = parts[1]
+    let body: str = request_body(raw)
+    if path == "/health" {
+        std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsiva 0.1.0")?
+        return ()
+    }
+    if path.starts_with("/mcp") && method == "POST" {
+        let reply: str = handle_mcp(ctx, body)
+        std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply")?
+        return ()
+    }
+    std.sys.Net.send(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+}
+
+/// Body of an HTTP request, honouring Content-Length.
+pub fn request_body(raw: str) -> str {
+    let head_end: u64 = raw.find("\r\n\r\n") ?? 0
+    if head_end == 0 { return "" }
+    let head: str = raw[0..head_end].clone()
+    let len: u64 = 0
+    for line in head.split("\r\n") {
+        if line.starts_with("Content-Length:") {
+            len = std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+        }
+    }
+    if len == 0 { return "" }
+    raw[head_end + 4..head_end + 4 + len]
+}
+
+test "parse_http_url checks" {
+    assert parse_http_url("http://127.0.0.1:8188") == .Some(("127.0.0.1", 8188))
+    assert parse_http_url("https://huggingface.co") == .None
+    assert parse_http_url("http://127.0.0.1:99999") == .None
+    assert parse_status("HTTP/1.1 200 OK\r\nX: y") == 200
+    assert parse_status("garbage") == 0
+}
+
+test "request_body content-length" {
+    let raw: str = "POST /mcp HTTP/1.1\r\nContent-Length: 5\r\n\r\n{\"a\"}EXTRA"
+    assert request_body(raw) == "{\"a\"}"
+    assert request_body("GET / HTTP/1.1\r\n\r\n") == ""
+}

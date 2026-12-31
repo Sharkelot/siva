@@ -1,0 +1,185 @@
+/// URL handling: ComfyUI base URL, HuggingFace hub URLs, model folders.
+/// Pure functions only; network code lives in `http` / `hf` / `discovery`.
+/// Mirrors Rust `src/url.rs` (the reference implementation).
+namespace siva
+
+pub const CANONICAL_BASE: str = "http://127.0.0.1:8188"
+
+/// `http://127.0.0.1:8188/` -> `http://127.0.0.1:8188`. None/blank -> canonical default.
+pub fn normalize_base_url(value: Option<str>) -> str {
+    if value is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return strip_trailing_slashes(t) }
+    }
+    CANONICAL_BASE
+}
+
+pub fn strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+pub fn strip_leading_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 47 { start += 1 }
+    s[start..s.len()].clone()
+}
+
+/// First set of COMFY_LOCAL_URL / COMFYUI_URL / COMFY_URL, else the canonical default.
+pub fn base_url_from_env() -> str needs { std.sys.Env } {
+    for key in ["COMFY_LOCAL_URL", "COMFYUI_URL", "COMFY_URL"] {
+        if std.sys.Env.var(key) is .Some(v) {
+            if !v.trim().is_empty() { return normalize_base_url(.Some(v)) }
+        }
+    }
+    normalize_base_url(.None)
+}
+
+pub fn join_url(base: str, path: str) -> str {
+    let out: str = strip_trailing_slashes(base)
+    out.push("/")
+    out.push(strip_leading_slashes(path))
+    out
+}
+
+/// Percent-encode one path segment (unreserved bytes pass through).
+pub fn encode_segment(s: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(s).view_of() {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126 {
+            out.push(std.text.from_utf8_slice([b]) ?? "")
+        } else {
+            out.push("%")
+            std.enc.push_hex_in(mut out, [b], 1, std.enc.Case.Upper)
+        }
+    }
+    out
+}
+
+priv fn pct_encode(s: str) -> str {
+    encode_segment(s)
+}
+
+/// `https://huggingface.co/api/models?limit=<n>` plus `&search=` when non-empty.
+/// Limit clamped to 1..=100.
+pub fn hf_search_url(query: str, limit: u64) -> str {
+    let n: u64 = std.num.clamp(limit, 1, 100)
+    let url: str = "https://huggingface.co/api/models?limit=$n"
+    let q: str = query.trim()
+    if !q.is_empty() { url.push("&search=${pct_encode(q)}") }
+    url
+}
+
+/// `https://huggingface.co/<repo>/resolve/<rev>/<file>`; revision defaults to `main`.
+/// File subfolders are preserved; each segment is encoded.
+pub fn hf_resolve_url(repo_id: str, revision: Option<str>, file: str) -> str {
+    let rev: str = if revision is .Some(r) && !r.trim().is_empty() { r.trim() } else { "main" }
+    let enc: Vec<str> = Vec.new<str>()
+    for seg in strip_leading_slashes(file).split("/") {
+        if !seg.is_empty() { push_str(mut enc, encode_segment(seg)) }
+    }
+    let out: str = "https://huggingface.co/${strip_leading_slashes(strip_trailing_slashes(repo_id))}/resolve/${encode_segment(rev)}/${std.text.join(enc, "/")}"
+    out
+}
+
+/// Full URL wins; else `repo_id` + `file`. `.None` on bad input (message in Rust: see hf_download).
+pub fn hf_download_url(repo_id: Option<str>, file: Option<str>, url: Option<str>, revision: Option<str>) -> Option<str> {
+    if url is .Some(u) && !u.trim().is_empty() {
+        if u.starts_with("http://") || u.starts_with("https://") { return .Some(u.trim()) }
+        return .None
+    }
+    if repo_id is .Some(repo) {
+        if file is .Some(f) {
+            let slashes: u64 = repo.split("/").len() - 1
+            if slashes == 1 { return .Some(hf_resolve_url(repo, revision, f)) }
+        }
+    }
+    .None
+}
+
+/// Caller model-type label -> ComfyUI-Shared model folder. Unknown -> `diffusion_models`.
+pub fn model_type_to_folder(model_type: str) -> str {
+    match std.text.ascii_lower_str(model_type.trim()) {
+        "checkpoint" | "checkpoints" | "ckpt" => "checkpoints",
+        "unet" | "diffusion" | "diffusion_model" | "diffusion_models" => "diffusion_models",
+        "vae" => "vae",
+        "lora" | "loras" => "loras",
+        "clip" | "text_encoder" | "text_encoders" => "text_encoders",
+        "controlnet" | "control_net" => "controlnet",
+        "upscale" | "upscaler" | "upscale_model" | "upscale_models" => "upscale_models",
+        "embedding" | "embeddings" => "embeddings",
+        "gligen" => "gligen",
+        "hypernetwork" | "hypernetworks" => "hypernetworks",
+        "audio" | "audio_encoder" | "audio_encoders" => "audio_encoders",
+        _ => "diffusion_models",
+    }
+}
+
+/// Loader class used for the post-download visibility grep, by folder.
+pub fn folder_to_loader(folder: str) -> Option<str> {
+    match folder {
+        "checkpoints" => .Some("CheckpointLoaderSimple"),
+        "diffusion_models" | "unet" => .Some("UNETLoader"),
+        "vae" => .Some("VAELoader"),
+        "loras" => .Some("LoraLoader"),
+        "text_encoders" => .Some("CLIPLoader"),
+        "controlnet" => .Some("ControlNetLoader"),
+        "upscale_models" => .Some("UpscaleModelLoader"),
+        _ => .None,
+    }
+}
+
+/// `<models_root>/<folder>/<filename>`; rejects absolute filenames and `..` segments.
+pub fn destination_path(models_root: str, folder: str, filename: str) -> Option<str> {
+    if filename.starts_with("/") { return .None }
+    for seg in filename.split("/") {
+        if seg == ".." { return .None }
+    }
+    let name: str = filename
+    for seg in filename.split("/") { name = seg }
+    if name.is_empty() || name == ".." || name == "." { return .None }
+    .Some(std.path.join(std.path.join(models_root, model_type_to_folder(folder)), name))
+}
+
+/// Human-readable message for an HTTP status from a gated HF download.
+pub fn describe_status(status: u64, repo_id: str) -> str {
+    match status {
+        401 => "$repo_id is gated or requires login: 401 — pass HF token (HF_TOKEN / token argument) and accept the repo licence first",
+        403 => "$repo_id: 403 forbidden — token lacks access or licence not accepted",
+        404 => "$repo_id: 404 not found — check repo_id / file name (see hf_search_models)",
+        429 => "$repo_id: 429 rate-limited — retry later",
+        _ => "$repo_id: HTTP $status",
+    }
+}
+
+test "base url normalize defaults" {
+    assert normalize_base_url(.None) == "http://127.0.0.1:8188"
+    assert normalize_base_url(.Some("  ")) == "http://127.0.0.1:8188"
+    assert normalize_base_url(.Some("http://127.0.0.1:8188/")) == "http://127.0.0.1:8188"
+    assert join_url("http://127.0.0.1:8188/", "/object_info") == "http://127.0.0.1:8188/object_info"
+}
+
+test "hf urls encode clamp" {
+    assert hf_search_url("", 20) == "https://huggingface.co/api/models?limit=20"
+    assert hf_search_url("flux 1", 0) == "https://huggingface.co/api/models?limit=1&search=flux%201"
+    assert hf_search_url("x", 999) == "https://huggingface.co/api/models?limit=100&search=x"
+    assert hf_resolve_url("owner/repo", .None, "sub/dir/model.safetensors") == "https://huggingface.co/owner/repo/resolve/main/sub/dir/model.safetensors"
+    assert hf_resolve_url("owner/repo", .Some("v1.0"), "m.gguf") == "https://huggingface.co/owner/repo/resolve/v1.0/m.gguf"
+    assert hf_download_url(.Some("owner/repo"), .Some("m.safetensors"), .None, .None) == .Some("https://huggingface.co/owner/repo/resolve/main/m.safetensors")
+    assert hf_download_url(.Some("repo-only"), .Some("m"), .None, .None) == .None
+    assert hf_download_url(.None, .None, .Some("ftp://x"), .None) == .None
+}
+
+test "folder mapping destination safety" {
+    assert model_type_to_folder("Checkpoint") == "checkpoints"
+    assert model_type_to_folder("lora") == "loras"
+    assert model_type_to_folder("vae") == "vae"
+    assert model_type_to_folder("mystery") == "diffusion_models"
+    assert folder_to_loader("checkpoints") == .Some("CheckpointLoaderSimple")
+    assert destination_path("/models", "lora", "a.safetensors") == .Some("/models/loras/a.safetensors")
+    assert destination_path("/models", "lora", "../escape.safetensors") == .None
+    assert destination_path("/models", "lora", "/abs.safetensors") == .None
+    assert describe_status(401, "o/r").contains("gated")
+}

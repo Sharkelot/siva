@@ -1,0 +1,676 @@
+/// SIVA (comfy-unified) in Blood: one headless MCP server for ComfyUI.
+/// Default: stdio (newline-delimited JSON-RPC, headless; needs only the
+/// ComfyUI backend on :8188). `--http [--bind 127.0.0.1:8765]`: HTTP
+/// streamable-style JSON-RPC on /mcp plus /health. The Rust binary in
+/// `../src` is the reference; this port mirrors its 39 tools, arg builders,
+/// env vars (COMFY_LOCAL_URL, COMFY_WHERE) and launch line.
+namespace siva
+
+pub const APP_VERSION: str = "0.1.0"
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+
+pub struct AppCtx {
+    pub base_url: str,
+    pub data_dir: str,
+    pub models_root: str,
+    pub comfy_bin: str,
+}
+
+pub fn load_ctx() -> AppCtx needs { std.sys.Env, std.sys.Fs } {
+    let data: str = data_dir()
+    let _ = try std.sys.Fs.make_dir_all(data)
+    AppCtx {
+        base_url: base_url_from_env(),
+        data_dir: data,
+        models_root: models_root(),
+        comfy_bin: comfy_bin(),
+    }
+}
+
+// ---------- JSON helpers ----------
+
+pub fn tool_result(v: std.json.Value, is_error: bool) -> std.json.Value {
+    let content = std.buf.new<std.json.Value>()
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("type", .Str { value: "text" })
+    b.push("text", .Str { value: v.encode() })
+    content.push(b.finish())
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("content", .List { items: content })
+    out.push("structuredContent", v)
+    out.push("isError", .Bool { value: is_error })
+    out.finish()
+}
+
+pub fn rpc_result(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("id", id)
+    b.push("result", result)
+    b.finish()
+}
+
+pub fn rpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let e: std.json.ObjectBuilder = std.json.object()
+    e.push("code", std.json.Value.from_i64(code))
+    e.push("message", .Str { value: message.clone() })
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("id", id)
+    b.push("error", e.finish())
+    b.finish()
+}
+
+pub fn str_arg(args: std.json.Value, key: str) -> Option<str> { str_field(args, key) }
+
+pub fn u64_arg(args: std.json.Value, key: str) -> Option<u64> { u64_field(args, key) }
+
+pub fn bool_arg(args: std.json.Value, key: str) -> Option<bool> { bool_field(args, key) }
+
+pub fn str_list_arg(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if args.get_view(key) is .Some(view) {
+        match view {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let v: std.json.Value = items.get(i)
+                    match v {
+                        .Str { value: sv } => out.push(sv.clone()),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn obj_arg(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    if args.get_view(key) is .Some(view) {
+        match view {
+            .Object { .. } => .Some(view.to_owned()),
+            _ => .None,
+        }
+    } else { .None }
+}
+
+// ---------- tool registry ----------
+
+pub struct PropSpec { pub name: str, pub json_type: str, pub required: bool }
+
+pub fn schema_for(props: [PropSpec]) -> std.json.Value {
+    let props_obj: std.json.ObjectBuilder = std.json.object()
+    let required = std.buf.new<std.json.Value>()
+    for p in props {
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("type", .Str { value: p.json_type.clone() })
+        props_obj.push(p.name, b.finish())
+        if p.required { required.push(.Str { value: p.name.clone() }) }
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("type", .Str { value: "object" })
+    out.push("properties", props_obj.finish())
+    out.push("required", .List { items: required })
+    out.push("additionalProperties", .Bool { value: true })
+    out.finish()
+}
+
+pub fn tool_defs() -> Vec<(str, str, Vec<PropSpec>)> {
+    let d: Vec<(str, str, Vec<PropSpec>)> = Vec.new<(str, str, Vec<PropSpec>)>()
+    d.push(("server_info", "Report this MCP server, the comfy CLI, and the live ComfyUI backend (system_stats, queue). Use before launch_comfyui / run_workflow.", []))
+    d.push(("launch_comfyui", "Start the LOCAL ComfyUI backend on :8188 with `comfy launch --background -- --port 8188` (+ extra_args after --).", [PropSpec { name: "extra_args", json_type: "array", required: false }]))
+    d.push(("run_workflow", "Run an API-format workflow file with `comfy run --workflow`. wait=true blocks until completion.", [PropSpec { name: "workflow_path", json_type: "string", required: true }, PropSpec { name: "wait", json_type: "boolean", required: false }, PropSpec { name: "timeout", json_type: "integer", required: false }]))
+    d.push(("job", "Inspect a prompt: action status|wait|cancel|queue|ls. queue lists jobs without a prompt_id.", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "prompt_id", json_type: "string", required: false }, PropSpec { name: "timeout", json_type: "integer", required: false }]))
+    d.push(("fetch_outputs", "Download outputs for a completed prompt_id with `comfy download`.", [PropSpec { name: "prompt_id", json_type: "string", required: true }, PropSpec { name: "out_dir", json_type: "string", required: false }]))
+    d.push(("system_stats", "GET /system_stats via `comfy system-stats`: per-device VRAM + system RAM/version.", []))
+    d.push(("free_vram", "Free VRAM / executor cache with `comfy free`. Never interrupts a running job.", [PropSpec { name: "unload_models", json_type: "boolean", required: false }, PropSpec { name: "free_memory", json_type: "boolean", required: false }]))
+    d.push(("get_logs", "Tail the captured ComfyUI log from `comfy launch --background`.", [PropSpec { name: "tail", json_type: "integer", required: false }, PropSpec { name: "port", json_type: "integer", required: false }]))
+    d.push(("upload_file", "Upload local files to ComfyUI's input directory with `comfy upload`.", [PropSpec { name: "paths", json_type: "array", required: true }, PropSpec { name: "overwrite", json_type: "boolean", required: false }]))
+    d.push(("validate_workflow", "Validate an API-format workflow file without submitting (`comfy workflow validate`).", [PropSpec { name: "workflow_path", json_type: "string", required: true }]))
+    d.push(("list_workflow_slots", "List the agent-tweakable slots a frontend-format workflow exposes (`comfy workflow slots`).", [PropSpec { name: "workflow_path", json_type: "string", required: true }]))
+    d.push(("set_workflow_slot", "Edit slot(s) IN PLACE with `comfy workflow set-slot` (never --stdout): the file on disk is the result. edits: [{address, value}].", [PropSpec { name: "workflow_path", json_type: "string", required: true }, PropSpec { name: "edits", json_type: "array", required: true }]))
+    d.push(("vary_workflow", "Produce N workflow variants from a slot value list (`comfy workflow vary`).", [PropSpec { name: "workflow_path", json_type: "string", required: true }, PropSpec { name: "count", json_type: "integer", required: true }, PropSpec { name: "slot", json_type: "string", required: false }]))
+    d.push(("list_workflow_notes", "List Note/MarkdownNote documentation nodes in a workflow file.", [PropSpec { name: "workflow_path", json_type: "string", required: true }]))
+    d.push(("create_workflow", "Write an API-format workflow JSON file from a nodes object (node id -> {class_type, inputs}). Writes the file; does not submit.", [PropSpec { name: "path", json_type: "string", required: true }, PropSpec { name: "nodes", json_type: "object", required: true }]))
+    d.push(("search_templates", "Search the Comfy workflow-template gallery (`comfy templates ls`).", [PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "kind", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("get_template", "Show full details for one gallery template (`comfy templates show`).", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "check_local", json_type: "boolean", required: false }]))
+    d.push(("fetch_template", "Fetch a template's workflow JSON to out_path (`comfy templates fetch -o`). Writes the file; stdout alone is never the result.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "out_path", json_type: "string", required: true }, PropSpec { name: "check_local", json_type: "boolean", required: false }]))
+    d.push(("check_template", "Report whether a gallery template is runnable on THIS install (`comfy templates check`): models present vs missing, partner-API need, custom nodes.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "check_local", json_type: "boolean", required: false }]))
+    d.push(("run_template", "Run a gallery template (`comfy run-template`). MANDATORY: checks local runnability first and refuses when non-runnable.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "params", json_type: "object", required: false }, PropSpec { name: "allow_spend", json_type: "boolean", required: false }]))
+    d.push(("nodes", "Introspect node classes: action ls|search|show. show takes `name`, search takes `query`.", [PropSpec { name: "action", json_type: "string", required: false }, PropSpec { name: "name", json_type: "string", required: false }, PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("get_node_info", "Full schema (inputs/outputs/defaults) for one node class via `comfy nodes show`.", [PropSpec { name: "name", json_type: "string", required: true }]))
+    d.push(("object_info", "Raw GET /object_info, or /object_info/<class> for one node class.", [PropSpec { name: "class", json_type: "string", required: false }]))
+    d.push(("search_models", "Search local model files with `comfy models search --where local` (always pass --type/folder: the index is large).", [PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "folder", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("list_local_models", "List local models in one folder via `comfy models search --where local --type <folder>`.", [PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "folder", json_type: "string", required: true }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("download_model", "Download a model by URL with `comfy model download`. background returns a download id to poll.", [PropSpec { name: "url", json_type: "string", required: true }, PropSpec { name: "relative_path", json_type: "string", required: false }, PropSpec { name: "filename", json_type: "string", required: false }, PropSpec { name: "background", json_type: "boolean", required: false }]))
+    d.push(("server_status", "MCP switch state, detected ComfyUI root/URL, Civitai CLI status, and active download count. Secrets are never returned.", []))
+    d.push(("comfyui_discover", "Rescan for ComfyUI installations and probe live URLs (8188 first, then 8189/8190).", []))
+    d.push(("civitai_search_models", "Search the public Civitai catalog through the local Civitai CLI (`models search --no-update-check`).", [PropSpec { name: "query", json_type: "string", required: true }, PropSpec { name: "type", json_type: "string", required: false }, PropSpec { name: "base_model", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }, PropSpec { name: "cursor", json_type: "string", required: false }, PropSpec { name: "nsfw", json_type: "boolean", required: false }]))
+    d.push(("civitai_get_model", "Get one Civitai model and its full version list through the local Civitai CLI.", [PropSpec { name: "model_id", json_type: "integer", required: true }]))
+    d.push(("civitai_get_version", "Get one exact Civitai model version, including downloadable files, sizes, and hashes.", [PropSpec { name: "version_id", json_type: "integer", required: true }]))
+    d.push(("civitai_plan_download", "Resolve a model download without transferring bytes (dry_run). Returns CLI target paths, sizes, and hashes.", [PropSpec { name: "model_id", json_type: "integer", required: false }, PropSpec { name: "version_id", json_type: "integer", required: false }, PropSpec { name: "file", json_type: "string", required: false }, PropSpec { name: "all", json_type: "boolean", required: false }, PropSpec { name: "target_dir", json_type: "string", required: false }, PropSpec { name: "force", json_type: "boolean", required: false }, PropSpec { name: "for_base", json_type: "string", required: false }]))
+    d.push(("civitai_download", "Start one asynchronous Civitai download on this host. Returns a job UUID immediately; poll with civitai_download_status.", [PropSpec { name: "model_id", json_type: "integer", required: false }, PropSpec { name: "version_id", json_type: "integer", required: false }, PropSpec { name: "file", json_type: "string", required: false }, PropSpec { name: "all", json_type: "boolean", required: false }, PropSpec { name: "target_dir", json_type: "string", required: false }, PropSpec { name: "force", json_type: "boolean", required: false }, PropSpec { name: "for_base", json_type: "string", required: false }]))
+    d.push(("civitai_download_status", "Return the current state and captured output for a download job UUID.", [PropSpec { name: "job_id", json_type: "string", required: true }]))
+    d.push(("civitai_downloads_list", "List the newest local Civitai download jobs.", [PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("civitai_download_cancel", "Cancel a queued or running local Civitai download job.", [PropSpec { name: "job_id", json_type: "string", required: true }]))
+    d.push(("hf_search_models", "Search the HuggingFace hub API (`https://huggingface.co/api/models?search=...`). Returns ids, downloads, likes, gated/private flags.", [PropSpec { name: "query", json_type: "string", required: true }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("hf_download_model", "Download a HuggingFace file by repo_id+file or full URL into the ComfyUI-Shared model tree (folder from model_type). Gated repos return a 401 message naming the token to pass.", [PropSpec { name: "repo_id", json_type: "string", required: false }, PropSpec { name: "file", json_type: "string", required: false }, PropSpec { name: "url", json_type: "string", required: false }, PropSpec { name: "revision", json_type: "string", required: false }, PropSpec { name: "model_type", json_type: "string", required: false }, PropSpec { name: "token", json_type: "string", required: false }]))
+    d.push(("troubleshoot", "Diagnose the backend in one call: queue, system_stats, object_info node count, expected_nodes presence, and a prompt_id verdict when given.", [PropSpec { name: "expected_nodes", json_type: "array", required: false }, PropSpec { name: "prompt_id", json_type: "string", required: false }]))
+    d
+}
+
+pub fn tools_list_json() -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for (name, desc, props) in tool_defs() {
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("name", .Str { value: name.clone() })
+        b.push("description", .Str { value: desc.clone() })
+        b.push("inputSchema", schema_for(props.view_of()))
+        items.push(b.finish())
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("tools", .List { items: items })
+    out.finish()
+}
+
+// ---------- boundary helpers ----------
+
+pub fn call_comfy(ctx: AppCtx, args: [str]) -> std.json.Value needs { std.sys.Process } {
+    run_json(ctx.comfy_bin, args) catch {
+        std.sys.IoError { .. } => return json_err("failed to run ${ctx.comfy_bin}"),
+        std.sys.Nonzero { .. } => return json_err("comfy exited nonzero"),
+    }
+}
+
+pub fn get_json_or_err(ctx: AppCtx, path: str) -> std.json.Value needs { std.sys.Net } {
+    http_json(ctx.base_url, path) ?? json_err("GET $path failed")
+}
+
+pub fn run_civitai(ctx: AppCtx, args: [str]) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved: ResolvedProgram = resolve_civitai(ctx.data_dir)
+    let out: std.sys.Output = run_process(resolved.program, args) catch {
+        std.sys.IoError { .. } => return json_err("failed to run Civitai CLI at ${resolved.program}"),
+        std.sys.Nonzero { .. } => return json_err("civitai exited nonzero"),
+    }
+    std.json.Value.parse(out.stdout) ?? json_raw2(out.stdout)
+}
+
+priv fn json_raw2(text: str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("raw", .Str { value: text.clone() })
+    b.finish()
+}
+
+pub fn download_req_from_args(args: std.json.Value) -> DownloadRequest {
+    DownloadRequest {
+        model_id: u64_arg(args, "model_id"),
+        version_id: u64_arg(args, "version_id"),
+        file: str_arg(args, "file"),
+        all: bool_arg(args, "all") ?? false,
+        target_dir: str_arg(args, "target_dir"),
+        force: bool_arg(args, "force") ?? false,
+        dry_run: false,
+        for_base: str_arg(args, "for_base"),
+    }
+}
+
+// ---------- tool dispatch ----------
+
+pub fn call_tool(ctx: AppCtx, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    match name {
+        "server_info" => tool_server_info(ctx),
+        "launch_comfyui" => tool_launch(ctx, args),
+        "run_workflow" => tool_run_workflow(ctx, args),
+        "job" => tool_job(ctx, args),
+        "fetch_outputs" => tool_fetch_outputs(ctx, args),
+        "system_stats" => call_comfy(ctx, ["system-stats"].to_vec()),
+        "free_vram" => call_comfy(ctx, free_args(bool_arg(args, "unload_models") ?? true, bool_arg(args, "free_memory") ?? false).view_of()),
+        "get_logs" => call_comfy(ctx, logs_args(u64_arg(args, "tail") ?? 200, u64_arg(args, "port")).view_of()),
+        "upload_file" => tool_upload(ctx, args),
+        "validate_workflow" => call_comfy(ctx, validate_args(str_arg(args, "workflow_path") ?? "").view_of()),
+        "list_workflow_slots" => call_comfy(ctx, workflow_slots_args(str_arg(args, "workflow_path") ?? "").view_of()),
+        "set_workflow_slot" => tool_set_slot(ctx, args),
+        "vary_workflow" => tool_vary(ctx, args),
+        "list_workflow_notes" => call_comfy(ctx, ["workflow", "notes", str_arg(args, "workflow_path") ?? ""].to_vec()),
+        "create_workflow" => tool_create(ctx, args),
+        "search_templates" => call_comfy(ctx, templates_ls_args(str_arg(args, "query"), str_arg(args, "kind"), u64_arg(args, "limit")).view_of()),
+        "get_template" => call_comfy(ctx, ["templates", "show", str_arg(args, "name") ?? ""].to_vec()),
+        "fetch_template" => tool_fetch_template(ctx, args),
+        "check_template" => tool_check_template(ctx, args),
+        "run_template" => tool_run_template(ctx, args),
+        "nodes" => call_comfy(ctx, nodes_args(str_arg(args, "action") ?? "ls", str_arg(args, "name"), str_arg(args, "query"), u64_arg(args, "limit")).view_of()),
+        "get_node_info" => tool_get_node_info(ctx, args),
+        "object_info" => tool_object_info(ctx, args),
+        "search_models" => call_comfy(ctx, models_search_args(str_arg(args, "query"), str_arg(args, "folder"), u64_arg(args, "limit")).view_of()),
+        "list_local_models" => tool_list_local_models(ctx, args),
+        "download_model" => call_comfy(ctx, download_model_args(str_arg(args, "url") ?? "", str_arg(args, "relative_path"), str_arg(args, "filename"), bool_arg(args, "background") ?? false).view_of()),
+        "server_status" => tool_server_status(ctx),
+        "comfyui_discover" => full_discovery(std.sys.Env.var("COMFY_LOCAL_URL")),
+        "civitai_search_models" => tool_civitai_search(ctx, args),
+        "civitai_get_model" => tool_civitai_get(ctx, args, "model"),
+        "civitai_get_version" => tool_civitai_get(ctx, args, "version"),
+        "civitai_plan_download" => tool_civitai_plan(ctx, args),
+        "civitai_download" => start_download(ctx.data_dir, download_req_from_args(args)),
+        "civitai_download_status" => tool_job_status(ctx, args),
+        "civitai_downloads_list" => list_jobs(ctx.data_dir, u64_arg(args, "limit") ?? 20),
+        "civitai_download_cancel" => tool_cancel(ctx, args),
+        "hf_search_models" => tool_hf_search(ctx, args),
+        "hf_download_model" => tool_hf_download(ctx, args),
+        "troubleshoot" => tool_troubleshoot(ctx, args),
+        _ => json_err("unknown tool: $name"),
+    }
+}
+
+pub fn tool_server_info(ctx: AppCtx) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("server", .Str { value: "comfy-unified" })
+    b.push("version", .Str { value: APP_VERSION })
+    b.push("base_url", .Str { value: ctx.base_url.clone() })
+    b.push("comfy_bin", .Str { value: ctx.comfy_bin.clone() })
+    b.push("transport", .Str { value: "stdio + streamable-http (--http)" })
+    let ver: std.sys.Output = run_process(ctx.comfy_bin, ["--version"].to_vec()) catch {
+        std.sys.IoError { .. } => return json_err("comfy --version failed"),
+        std.sys.Nonzero { .. } => return json_err("comfy --version exited nonzero"),
+    }
+    b.push("comfy_cli", std.json.Value.parse(ver.stdout) ?? .Str { value: ver.stdout })
+    b.push("system_stats", get_json_or_err(ctx, "/system_stats"))
+    b.push("queue", get_json_or_err(ctx, "/queue"))
+    b.finish()
+}
+
+pub fn tool_launch(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let extra: Vec<str> = str_list_arg(args, "extra_args")
+    for a in extra {
+        if a.contains("\0") { return json_err("extra_args cannot contain NUL") }
+    }
+    let a: Vec<str> = launch_args(extra.view_of())
+    let out: std.sys.Output = run_process(ctx.comfy_bin, a.view_of()) catch {
+        std.sys.IoError { .. } => return json_err("failed to run ${ctx.comfy_bin}"),
+        std.sys.Nonzero { .. } => return json_err("comfy launch exited nonzero"),
+    }
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("ok", .Bool { value: true })
+    b.push("command", .Str { value: "${ctx.comfy_bin} ${std.text.join(a, " ")}" })
+    b.push("output", .Str { value: out.stdout })
+    b.finish()
+}
+
+pub fn tool_run_workflow(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let path: str = str_arg(args, "workflow_path") ?? ""
+    if !is_file(path) { return json_err("workflow file not found: $path") }
+    call_comfy(ctx, run_workflow_args(path, bool_arg(args, "wait") ?? false, u64_arg(args, "timeout")).view_of())
+}
+
+pub fn tool_job(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    if !(action == "status" || action == "wait" || action == "cancel" || action == "queue" || action == "ls") {
+        return json_err("action must be status, wait, cancel, or queue")
+    }
+    if action != "queue" && action != "ls" && str_arg(args, "prompt_id") is .None {
+        return json_err("prompt_id is required for this action")
+    }
+    call_comfy(ctx, job_args(action, str_arg(args, "prompt_id"), u64_arg(args, "timeout")).view_of())
+}
+
+pub fn tool_fetch_outputs(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    call_comfy(ctx, fetch_outputs_args(str_arg(args, "prompt_id") ?? "", str_arg(args, "out_dir")).view_of())
+}
+
+pub fn tool_upload(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let paths: Vec<str> = str_list_arg(args, "paths")
+    if paths.is_empty() { return json_err("paths must not be empty") }
+    call_comfy(ctx, upload_args(paths.view_of(), bool_arg(args, "overwrite") ?? false).view_of())
+}
+
+pub fn tool_set_slot(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let path: str = str_arg(args, "workflow_path") ?? ""
+    let edits: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    if args.get_view("edits") is .Some(view) {
+        match view {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let e: std.json.Value = items.get(i)
+                    if str_field(e, "address") is .Some(addr) {
+                        if !slot_address_is_safe(addr) { return json_err("invalid slot address: $addr") }
+                        edits.push((addr, e.get("value") catch { std.NotFound { .. } => .Null }))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if edits.is_empty() { return json_err("edits must not be empty") }
+    let v: std.json.Value = call_comfy(ctx, set_slot_args(path, edits.view_of()).view_of())
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("ok", .Bool { value: true })
+    b.push("written_to_file", .Bool { value: is_file(path) })
+    b.push("path", .Str { value: path })
+    b.push("result", v)
+    b.finish()
+}
+
+pub fn tool_vary(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let count: u64 = u64_arg(args, "count") ?? 0
+    if count == 0 { return json_err("count must be at least 1") }
+    call_comfy(ctx, vary_args(str_arg(args, "workflow_path") ?? "", u64_arg(args, "count") ?? 1, str_arg(args, "slot")).view_of())
+}
+
+pub fn tool_create(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let path: str = str_arg(args, "path") ?? ""
+    if obj_arg(args, "nodes") is .Some(nodes) {
+        let _ = try write_workflow_file(path, nodes)
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("ok", .Bool { value: true })
+        b.push("path", .Str { value: path })
+        b.finish()
+    } else {
+        json_err("nodes must be a JSON object keyed by node id")
+    }
+}
+
+pub fn tool_fetch_template(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let name: str = str_arg(args, "name") ?? ""
+    let out_path: str = str_arg(args, "out_path") ?? ""
+    let v: std.json.Value = call_comfy(ctx, ["templates", "fetch", name, "-o", out_path.clone()].to_vec())
+    if is_file(out_path) {
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("ok", .Bool { value: true })
+        b.push("path", .Str { value: out_path })
+        b.push("result", v)
+        b.finish()
+    } else {
+        json_err("templates fetch reported success but no file was written")
+    }
+}
+
+pub fn tool_check_template(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let v: std.json.Value = call_comfy(ctx, ["templates", "check", str_arg(args, "name") ?? ""].to_vec())
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("runnable", .Bool { value: is_runnable(v.get("data") ?? v) })
+    b.push("result", v)
+    b.finish()
+}
+
+pub fn tool_run_template(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let name: str = str_arg(args, "name") ?? ""
+    let check: std.json.Value = call_comfy(ctx, ["templates", "check", name.clone()].to_vec())
+    if bool_field(check, "ok") == .Some(false) {
+        return json_err("runnability check failed (not run): $check")
+    }
+    if !is_runnable(check.get("data") ?? check) {
+        return json_err("template is not runnable on this install; run check_template for details")
+    }
+    let params: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    if obj_arg(args, "params") is .Some(p) {
+        match p {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    params.push((keys.get(i).clone(), values.get(i).clone()))
+                }
+            },
+            _ => {},
+        }
+    }
+    call_comfy(ctx, run_template_args(name, params.view_of(), bool_arg(args, "allow_spend") ?? false).view_of())
+}
+
+pub fn tool_get_node_info(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    if str_arg(args, "name") is .Some(n) {
+        call_comfy(ctx, ["nodes", "show", n].to_vec())
+    } else {
+        json_err("name (node class) is required")
+    }
+}
+
+pub fn tool_object_info(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Net } {
+    let path: str = if str_arg(args, "class") is .Some(c) { "/object_info/$c" } else { "/object_info" }
+    get_json_or_err(ctx, path)
+}
+
+pub fn tool_list_local_models(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    if str_arg(args, "folder") is .Some(_) {
+        call_comfy(ctx, models_search_args(.None, str_arg(args, "folder"), u64_arg(args, "limit")).view_of())
+    } else {
+        json_err("folder is required (e.g. checkpoints, loras, vae)")
+    }
+}
+
+pub fn tool_server_status(ctx: AppCtx) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let resolved: ResolvedProgram = resolve_civitai(ctx.data_dir)
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("server", .Str { value: "comfy-unified" })
+    b.push("version", .Str { value: APP_VERSION })
+    b.push("base_url", .Str { value: ctx.base_url.clone() })
+    b.push("civitai_cli", .Str { value: resolved.program })
+    b.push("active_downloads", std.json.Value.from_u64(0))
+    b.finish()
+}
+
+pub fn tool_civitai_search(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let query: str = str_arg(args, "query") ?? ""
+    if validate_text("query", query) is .Some(e) { return json_err(e) }
+    if search_args(query, str_arg(args, "type"), str_arg(args, "base_model"), u64_arg(args, "limit") ?? 20, str_arg(args, "cursor"), bool_arg(args, "nsfw") ?? false, true) is .Some(a) {
+        run_civitai(ctx, a.view_of())
+    } else {
+        json_err("invalid search arguments")
+    }
+}
+
+pub fn tool_civitai_get(ctx: AppCtx, args: std.json.Value, kind: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id: u64 = if kind == "model" { u64_arg(args, "model_id") ?? 0 } else { u64_arg(args, "version_id") ?? 0 }
+    if get_args(kind, id, true) is .Some(a) {
+        run_civitai(ctx, a.view_of())
+    } else {
+        json_err("id must be greater than zero")
+    }
+}
+
+pub fn tool_civitai_plan(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let req: DownloadRequest = download_req_from_args(args)
+    req.dry_run = true
+    if build_download_args(req, comfy_root()) is .Some(a) {
+        run_civitai(ctx, a.view_of())
+    } else if validate_download_req(req) is .Some(e) {
+        json_err(e)
+    } else {
+        json_err("target_dir is required when no ComfyUI root was discovered")
+    }
+}
+
+pub fn tool_job_status(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let id: str = str_arg(args, "job_id") ?? ""
+    read_job(ctx.data_dir, id) ?? json_err("download job not found: $id")
+}
+
+pub fn tool_cancel(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    cancel_job(ctx.data_dir, str_arg(args, "job_id") ?? "")
+}
+
+pub fn tool_hf_search(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    if str_arg(args, "query") is .Some(q) {
+        hf_search(q, u64_arg(args, "limit") ?? 20) ?? json_err("huggingface search failed")
+    } else {
+        json_err("query is required")
+    }
+}
+
+pub fn tool_hf_download(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let token: Option<str> = if str_arg(args, "token") is .Some(t) { .Some(t) } else { std.sys.Env.var("HF_TOKEN") }
+    let out: std.json.Value = hf_download(str_arg(args, "repo_id"), str_arg(args, "file"), str_arg(args, "url"), str_arg(args, "revision"), str_arg(args, "model_type") ?? "diffusion_models", token, ctx.models_root)
+    if str_field(out, "path") is .Some(p) && str_field(out, "loader") is .Some(l) {
+        let filename: str = last_segment(p)
+        let visible: bool = verify_visible(ctx.base_url, .Some(l.clone()), filename)
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("path", .Str { value: p })
+        b.push("folder", .Str { value: str_field(out, "folder") ?? "" })
+        b.push("loader", opt_str(.Some(l)))
+        b.push("visible", .Bool { value: visible })
+        b.push("bytes", out.get("bytes") ?? std.json.Value.from_u64(0))
+        b.push("url", .Str { value: str_field(out, "url") ?? "" })
+        return b.finish()
+    }
+    out
+}
+
+pub fn tool_troubleshoot(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Process } {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("base_url", .Str { value: ctx.base_url.clone() })
+    b.push("queue", get_json_or_err(ctx, "/queue"))
+    b.push("system_stats", get_json_or_err(ctx, "/system_stats"))
+    if http_json(ctx.base_url, "/object_info") is .Some(info) {
+        match info {
+            .Object { keys, values } => {
+                b.push("object_info_node_count", std.json.Value.from_u64(keys.len()))
+                let expected: Vec<str> = str_list_arg(args, "expected_nodes")
+                if !expected.is_empty() {
+                    let missing = std.buf.new<std.json.Value>()
+                    for n in expected {
+                        if info.get_view(n) is .None { missing.push(.Str { value: n.clone() }) }
+                    }
+                    b.push("expected_nodes_missing", .List { items: missing })
+                }
+            },
+            _ => {},
+        }
+    } else {
+        b.push("object_info_error", .Str { value: "GET /object_info failed" })
+    }
+    if str_arg(args, "prompt_id") is .Some(pid) {
+        b.push("job", call_comfy(ctx, job_args("status", .Some(pid), .None).view_of()))
+    }
+    b.finish()
+}
+
+// ---------- MCP message handling ----------
+
+pub fn handle_mcp(ctx: AppCtx, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let msg: std.json.Value = std.json.Value.parse(body) ?? .Null
+    if msg is .Null { return rpc_error(.Null, -32700, "parse error").encode() }
+    let id: std.json.Value = msg.get("id") ?? .Null
+    let method: str = str_field(msg, "method") ?? ""
+    if method.starts_with("notifications/") { return "" }
+    match method {
+        "initialize" => {
+            let caps: std.json.ObjectBuilder = std.json.object()
+            let tools_cap: std.json.ObjectBuilder = std.json.object()
+            caps.push("tools", tools_cap.finish())
+            let info: std.json.ObjectBuilder = std.json.object()
+            info.push("name", .Str { value: "comfy-unified" })
+            info.push("version", .Str { value: APP_VERSION })
+            info.push("title", .Str { value: "ComfyUI Unified" })
+            info.push("description", .Str { value: "One Blood MCP server: comfy-cli workflows/templates/nodes, Civitai, HuggingFace, object_info, free VRAM, troubleshoot." })
+            let result: std.json.ObjectBuilder = std.json.object()
+            result.push("protocolVersion", .Str { value: PROTOCOL_VERSION })
+            result.push("capabilities", caps.finish())
+            result.push("serverInfo", info.finish())
+            result.push("instructions", .Str { value: "Canonical backend is http://127.0.0.1:8188 (COMFY_LOCAL_URL). launch_comfyui only starts it; stop/restart/update are owner-gated and intentionally absent. run_template always checks runnability first. set_workflow_slot writes the file in place. Civitai downloads return a UUID; poll civitai_download_status. HuggingFace downloads land in the ComfyUI-Shared model tree and are verified via /object_info/<Loader>." })
+            rpc_result(id, result.finish()).encode()
+        },
+        "ping" => rpc_result(id, std.json.Value.parse("{}") ?? .Null).encode(),
+        "tools/list" => rpc_result(id, tools_list_json()).encode(),
+        "tools/call" => {
+            let params: std.json.Value = msg.get("params") catch { std.NotFound { .. } => .Null }
+            let name: str = str_field(params, "name") ?? ""
+            let args: std.json.Value = params.get("arguments") catch { std.NotFound { .. } => std.json.Value.parse("{}") ?? .Null }
+            let v: std.json.Value = call_tool(ctx, name, args)
+            rpc_result(id, tool_result(v, bool_field(v, "ok") == .Some(false))).encode()
+        },
+        _ => rpc_error(id, -32601, "method not found: $method").encode(),
+    }
+}
+
+/// Dispatch one stdio line; `.None` means no response (notification).
+pub fn handle_line(ctx: AppCtx, line: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let text: str = handle_mcp(ctx, line)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn serve_stdio(ctx: AppCtx) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let pending: str = ""
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            if !pending.trim().is_empty() {
+                if handle_line(ctx, pending) is .Some(reply) { std.sys.Stdio.write_out(reply)? }
+            }
+            return ()
+        }
+        let chunk: str = buf.to_str() ?? ""
+        buf.clear()
+        pending.push(chunk)
+        let segments: Vec<str> = pending.split("\n")
+        if segments.len() > 1 {
+            let tail: str = segments.get(segments.len() - 1) catch { std.NotFound { .. } => "" }
+            for i in 0..segments.len() - 1 {
+                let line: str = segments.get(i) catch { std.NotFound { .. } => "" }
+                if !line.trim().is_empty() {
+                    if handle_line(ctx, line) is .Some(reply) {
+                        std.sys.Stdio.write_out("$reply\n")?
+                    }
+                }
+            }
+            pending = tail
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let ctx: AppCtx = load_ctx()
+    let args: Vec<str> = std.os.args()
+    let bind: str = "127.0.0.1:8765"
+    let http_mode: bool = false
+    for i in 0..args.len() {
+        let a: str = args.get(i) catch { std.NotFound { .. } => "" }
+        if a == "--http" { http_mode = true }
+        if a == "--bind" && i + 1 < args.len() { bind = args.get(i + 1) catch { std.NotFound { .. } => bind } }
+    }
+    if http_mode {
+        serve_http(bind) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    serve_stdio(ctx) catch {
+        std.sys.IoError { .. } => return 1,
+        std.Malformed { .. } => return 1,
+    }
+    0
+}
+
+test "tools list has 39" {
+    let v: std.json.Value = tools_list_json()
+    if v.get_view("tools") is .Some(view) {
+        match view {
+            .List { items } => assert items.len() == 39,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "initialize and ping" {
+    provide { std.sys.Host } {
+        test_initialize_and_ping()
+    }
+}
+
+pub fn test_initialize_and_ping() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let ctx: AppCtx = AppCtx { base_url: "http://127.0.0.1:8188", data_dir: "/tmp", models_root: "/tmp", comfy_bin: "comfy" }
+    let init: str = handle_mcp(ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init.contains("protocolVersion")
+    assert init.contains("comfy-unified")
+    let ping: str = handle_mcp(ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+    assert ping.contains("\"id\":2")
+    assert handle_mcp(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+}
+
+test "query rejects bad values" {
+    assert validate_text("query", "") is .Some(_)
+    assert validate_text("query", "a\nb") is .Some(_)
+    assert validate_text("query", "pony") == .None
+}
+
+test "normalize canonical port" {
+    assert normalize_base_url(.Some("http://127.0.0.1:8188/")) == "http://127.0.0.1:8188"
+}

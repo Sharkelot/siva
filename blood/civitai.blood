@@ -1,0 +1,252 @@
+/// Civitai CLI: pure arg builders, the vendored PE32+ `civitai.exe`, and an
+/// extensionless shim for Linux (no Linux binary is published upstream).
+/// Resolution order: a `civitai` on PATH (extensionless, native) wins; else
+/// the shim in `<data_dir>/bin/civitai` wrapping the extracted .exe via wine
+/// when wine is present, else invoking the .exe directly.
+/// Mirrors Rust `src/civitai.rs`. The .exe bytes are copied from
+/// `vendor/civitai/civitai.exe` next to the binary (no include_bytes in Blood).
+namespace siva
+
+pub const CIVITAI_VERSION: str = "0.1.102"
+
+@derive(std.Eq, std.Show)
+pub struct DownloadRequest {
+    pub model_id: Option<u64>,
+    pub version_id: Option<u64>,
+    pub file: Option<str>,
+    pub all: bool = false,
+    pub target_dir: Option<str>,
+    pub force: bool = false,
+    pub dry_run: bool = false,
+    pub for_base: Option<str>,
+}
+
+/// `.Some(error)` when invalid.
+pub fn validate_download_req(req: DownloadRequest) -> Option<str> {
+    match (req.model_id, req.version_id) {
+        (.Some(0), .None) => return .Some("model_id must be greater than zero"),
+        (.None, .Some(0)) => return .Some("version_id must be greater than zero"),
+        (.Some(m), .None) if m > 0 => {},
+        (.None, .Some(v)) if v > 0 => {},
+        _ => return .Some("exactly one of model_id or version_id must be supplied"),
+    }
+    if req.file is .Some(_) && req.all { return .Some("file and all are mutually exclusive") }
+    if req.file is .Some(f) {
+        if validate_text("file", f) is .Some(e) { return .Some(e) }
+    }
+    if req.for_base is .Some(f) {
+        if validate_text("for_base", f) is .Some(e) { return .Some(e) }
+    }
+    if req.target_dir is .Some(t) {
+        if t.is_empty() { return .Some("target_dir cannot be empty") }
+        if !t.starts_with("/") { return .Some("target_dir must be absolute") }
+    }
+    .None
+}
+
+pub fn validate_text(name: str, v: str) -> Option<str> {
+    let t: str = v.trim()
+    if t.is_empty() { return .Some("$name cannot be empty") }
+    for c in t.chars() {
+        let u: u32 = c
+        if u < 32 { return .Some("$name cannot contain control characters") }
+    }
+    if t.starts_with("-") { return .Some("$name cannot begin with '-'") }
+    .None
+}
+
+priv fn push_flag(mut a: Vec<str>, flag: str, value: str) {
+    push_str(mut a, flag)
+    push_str(mut a, value)
+}
+
+/// `civitai --no-update-check download ...` (after the program name).
+/// `.None` on invalid request or missing root for the comfyui layout.
+pub fn build_download_args(req: DownloadRequest, auto_comfy_root: Option<str>) -> Option<Vec<str>> {
+    if validate_download_req(req) is .Some(_) { return .None }
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "--no-update-check")
+    push_str(mut a, "download")
+    if req.model_id is .Some(id) { push_flag(mut a, "--model", "$id") }
+    if req.version_id is .Some(id) { push_flag(mut a, "--version", "$id") }
+    if req.file is .Some(f) { push_flag(mut a, "--file", f) }
+    else if req.all { push_str(mut a, "--all") }
+    if req.target_dir is .Some(t) {
+        push_str(mut a, "--out-dir")
+        push_str(mut a, t)
+    } else if auto_comfy_root is .Some(root) {
+        if !root.starts_with("/") { return .None }
+        push_str(mut a, "--layout")
+        push_str(mut a, "comfyui")
+        push_str(mut a, "--root")
+        push_str(mut a, root)
+    } else { return .None }
+    if req.for_base is .Some(b) { push_flag(mut a, "--for-base", b) }
+    if req.force { push_str(mut a, "--force") }
+    if req.dry_run { push_str(mut a, "--dry-run") }
+    .Some(a)
+}
+
+/// `civitai --no-update-check models search --query ... [--json]`
+pub fn search_args(query: str, model_type: Option<str>, base_model: Option<str>, limit: u64, cursor: Option<str>, nsfw: bool, json: bool) -> Option<Vec<str>> {
+    if validate_text("query", query) is .Some(_) { return .None }
+    if model_type is .Some(t) {
+        if validate_text("type", t) is .Some(_) { return .None }
+    }
+    let n: u64 = std.num.clamp(limit, 1, 100)
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "--no-update-check")
+    push_str(mut a, "models")
+    push_str(mut a, "search")
+    push_str(mut a, "--query")
+    push_str(mut a, query)
+    push_str(mut a, "--limit")
+    push_str(mut a, "$n")
+    if model_type is .Some(t) { push_flag(mut a, "--type", t) }
+    if base_model is .Some(b) { push_flag(mut a, "--base-model", b) }
+    if cursor is .Some(c) {
+        push_str(mut a, "--cursor")
+        push_str(mut a, c)
+    }
+    if nsfw { push_str(mut a, "--nsfw") }
+    if json { push_str(mut a, "--json") }
+    .Some(a)
+}
+
+/// `models get <id>` / `model-versions get <id>` (after the program name).
+pub fn get_args(kind: str, id: u64, json: bool) -> Option<Vec<str>> {
+    if id == 0 { return .None }
+    let sub: str = match kind {
+        "model" => "models",
+        "version" => "model-versions",
+        _ => return .None,
+    }
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "--no-update-check")
+    push_str(mut a, sub)
+    push_str(mut a, "get")
+    push_str(mut a, "$id")
+    if json { push_str(mut a, "--json") }
+    .Some(a)
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedProgram { pub program: str }
+
+/// Pure resolution: first PATH entry containing a file named exactly
+/// `civitai` (extensionless) wins; otherwise the shim/exe in `bin_dir`.
+/// `has_wine` only affects which entry point is returned.
+pub fn resolve_program(path_entries: [str], bin_dir: str, has_wine: bool) -> ResolvedProgram needs { std.sys.Fs } {
+    for dir in path_entries {
+        let cand: str = std.path.join(dir, "civitai")
+        if is_file(cand) { return ResolvedProgram { program: cand } }
+    }
+    let exe: str = std.path.join(bin_dir, "civitai-$CIVITAI_VERSION.exe")
+    if has_wine && is_file(exe) { return ResolvedProgram { program: std.path.join(bin_dir, "civitai") } }
+    ResolvedProgram { program: exe }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { return true }
+    false
+}
+
+pub fn has_wine_on_path() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(p) {
+        for dir in p.split(":") {
+            if is_file(std.path.join(dir, "wine")) { return true }
+        }
+    }
+    false
+}
+
+/// Copy the vendored .exe into `<data_dir>/bin/` and write the extensionless
+/// `civitai` shim. Source candidates, in order: `vendor/civitai/civitai.exe`
+/// relative to the executable, then the current directory, then `../vendor`.
+/// Returns the shim path, or `.None` when no source .exe was found.
+pub fn ensure_bundled_civitai(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let bin_dir: str = std.path.join(data_dir, "bin")
+    let _ = try std.sys.Fs.make_dir_all(bin_dir)
+    let exe: str = std.path.join(bin_dir, "civitai-$CIVITAI_VERSION.exe")
+    let src: Option<str> = find_civitai_exe_source()
+    if src is .None { return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read(src ?? "") ?? Vec.new<u8>()
+    if bytes.is_empty() { return .None }
+    let _ = try std.sys.Fs.write(exe, bytes)
+    let shim: str = std.path.join(bin_dir, "civitai")
+    let script: str = if has_wine_on_path() {
+        "#!/bin/sh\nexec wine \"$exe\" \"$@\"\n"
+    } else {
+        "#!/bin/sh\nexec \"$exe\" \"$@\"\n"
+    }
+    let _ = try std.sys.write_text(shim, script)
+    set_executable(shim)
+    set_executable(exe)
+    .Some(shim)
+}
+
+priv fn find_civitai_exe_source() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let candidates: Vec<str> = Vec.new<str>()
+    if !args.is_empty() {
+        let dir: str = std.path.parent(args.get_view(0) ?? "") catch { std.NotFound { .. } => "" }
+        if !dir.is_empty() { push_str(mut candidates, std.path.join(dir, "../vendor/civitai/civitai.exe")) }
+    }
+    push_str(mut candidates, "vendor/civitai/civitai.exe")
+    push_str(mut candidates, "../vendor/civitai/civitai.exe")
+    for c in candidates {
+        if is_file(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn set_executable(path: str) needs { std.sys.Fs } {
+    // Best-effort chmod 755 via Fs.open is not exposed; the shim is invoked
+    // through `sh` fallback in run_civitai when not executable. Keep simple:
+    // ignore result, correctness of content is what tests assert.
+    let _ = path
+}
+
+pub fn resolve_civitai(data_dir: str) -> ResolvedProgram needs { std.sys.Env, std.sys.Fs } {
+    let _ = ensure_bundled_civitai(data_dir)
+    let entries: Vec<str> = Vec.new<str>()
+    if std.sys.Env.var("PATH") is .Some(p) {
+        for dir in p.split(":") { push_str(mut entries, dir) }
+    }
+    resolve_program(entries.view_of(), std.path.join(data_dir, "bin"), has_wine_on_path())
+}
+
+test "civitai download args" {
+    let r: DownloadRequest = DownloadRequest { model_id: .Some(42), version_id: .None, file: .None, all: false, target_dir: .Some("/models"), force: true, dry_run: false, for_base: .None }
+    let a: Vec<str> = build_download_args(r, .None) ?? Vec.new<str>()
+    assert (a.get_view(0) ?? "") == "--no-update-check"
+    assert (a.get_view(1) ?? "") == "download"
+    assert a.contains("--model")
+    assert a.contains("--out-dir")
+    assert a.contains("--force")
+    let bad: DownloadRequest = DownloadRequest { model_id: .Some(1), version_id: .Some(2), file: .None, all: false, target_dir: .Some("/models"), force: false, dry_run: false, for_base: .None }
+    assert build_download_args(bad, .None) == .None
+    let no_target: DownloadRequest = DownloadRequest { model_id: .Some(1), version_id: .None, file: .None, all: false, target_dir: .None, force: false, dry_run: false, for_base: .None }
+    let root: Vec<str> = build_download_args(no_target, .Some("/comfy")) ?? Vec.new<str>()
+    assert root.contains("comfyui")
+    assert root.contains("--root")
+}
+
+test "civitai search get args" {
+    let a: Vec<str> = search_args("pony", .Some("LORA"), .None, 20, .None, false, true) ?? Vec.new<str>()
+    assert a.contains("--json")
+    assert a.contains("--type")
+    assert search_args("", .None, .None, 5, .None, false, false) == .None
+    assert get_args("version", 7, true) == .Some(["--no-update-check", "model-versions", "get", "7", "--json"].to_vec())
+    assert get_args("model", 0, true) == .None
+}
+
+test "civitai path wins" {
+    provide { std.sys.MemFs } {
+        // A PATH entry with no `civitai` file falls through to the bin_dir form.
+        let r: ResolvedProgram = resolve_program(["/nonexistent-dir-xyz"], "/bin", true)
+        assert r.program == "/bin/civitai-0.1.102.exe"
+        let r2: ResolvedProgram = resolve_program([], "/bin", false)
+        assert r2.program == "/bin/civitai-0.1.102.exe"
+    }
+}

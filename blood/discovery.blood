@@ -1,0 +1,114 @@
+/// ComfyUI discovery: validate a root, probe local ports, pick a base URL.
+/// Port order is canonical-first: 8188, then 8189, then 8190.
+/// Mirrors Rust `src/discovery.rs`.
+namespace siva
+
+pub const COMMON_PORTS: [u16; 3] = [8188, 8189, 8190]
+
+@derive(std.Eq, std.Show)
+pub struct ComfyCandidate { pub path: str, pub source: str, pub valid: bool }
+
+pub fn validate_comfyui_root(path: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(path) { return false }
+    is_file(std.path.join(path, "main.py")) && is_file(std.path.join(path, "folder_paths.py"))
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+/// Candidate roots in priority order (env first, then known install layouts).
+pub fn candidate_roots() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for var in ["COMFYUI_PATH", "COMFYUI_ROOT", "COMFYUI_HOME"] {
+        if std.sys.Env.var(var) is .Some(v) {
+            if !v.is_empty() { out.push((v, "environment:$var")) }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        out.push((std.path.join(home, "mnt/comfy-nvme/comfy/ComfyUI (1)/ComfyUI"), "desktop-install"))
+        out.push((std.path.join(home, "ComfyUI"), "home:ComfyUI"))
+        out.push((std.path.join(home, "Projects/ComfyUI"), "home:Projects/ComfyUI"))
+    }
+    out
+}
+
+pub fn discover_roots() -> Vec<ComfyCandidate> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<ComfyCandidate> = Vec.new<ComfyCandidate>()
+    let seen: Vec<str> = Vec.new<str>()
+    for (path, source) in candidate_roots() {
+        let valid: bool = validate_comfyui_root(path)
+        if valid || source.starts_with("environment:") {
+            if !seen.contains(path) {
+                seen.push(path.clone())
+                out.push(ComfyCandidate { path: path.clone(), source: source.clone(), valid: valid })
+            }
+        }
+    }
+    out
+}
+
+/// True when `base_url` answers GET /system_stats with `system` + `devices`.
+pub fn probe_url(base_url: str) -> bool needs { std.sys.Net } {
+    if http_get(base_url, "/system_stats") is .Some(r) {
+        if r.status >= 200 && r.status < 300 {
+            let v: std.json.Value = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return false }
+            return v.get_view("system") is .Some(_) && v.get_view("devices") is .Some(_)
+        }
+    }
+    false
+}
+
+/// Probe `manual` first (preserved even when offline), else common ports.
+pub fn discover_base_url(manual: Option<str>) -> (Option<str>, bool) needs { std.sys.Net } {
+    if manual is .Some(m) && !m.trim().is_empty() {
+        let url: str = normalize_base_url(.Some(m.clone()))
+        return (.Some(url.clone()), probe_url(url))
+    }
+    for port in COMMON_PORTS {
+        let url: str = "http://127.0.0.1:$port"
+        if probe_url(url) { return (.Some(url), true) }
+    }
+    (.None, false)
+}
+
+pub fn full_discovery(manual_url: Option<str>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let candidates: Vec<ComfyCandidate> = discover_roots()
+    let (base_url, _) = discover_base_url(manual_url)
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("candidates", candidates_json(candidates))
+    b.push("base_url", opt_str(base_url))
+    b.finish()
+}
+
+pub fn opt_str(v: Option<str>) -> std.json.Value {
+    if v is .Some(s) { .Str { value: s.clone() } } else { .Null }
+}
+
+pub fn candidates_json(candidates: [ComfyCandidate]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for c in candidates {
+        let b: std.json.ObjectBuilder = std.json.object()
+        b.push("path", .Str { value: c.path.clone() })
+        b.push("source", .Str { value: c.source.clone() })
+        b.push("valid", .Bool { value: c.valid })
+        items.push(b.finish())
+    }
+    .List { items: items }
+}
+
+test "common ports canonical first" {
+    assert COMMON_PORTS == [8188, 8189, 8190]
+}
+
+test "root validation entry files" {
+    provide { std.sys.MemFs } {
+        assert !validate_comfyui_root("/root")
+        let _ = try std.sys.Fs.make_dir_all("/root")
+        let _ = try std.sys.write_text("/root/main.py", "")
+        assert !validate_comfyui_root("/root")
+        let _ = try std.sys.write_text("/root/folder_paths.py", "")
+        assert validate_comfyui_root("/root")
+    }
+}
