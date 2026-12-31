@@ -91,6 +91,24 @@ lands in `~/ComfyUI-Shared/models/<folder>`; verified via
 `/object_info/<Loader>`), `troubleshoot` (queue + system_stats +
 object_info expected-node diff).
 
+## API keys
+
+Both binaries take the same keys, no restart needed:
+
+| Key | Where | Effect |
+|---|---|---|
+| `HF_TOKEN` (or `token` argument) | env, or per-call | HuggingFace `Authorization: Bearer`. Without it gated repos return 401 naming the token; with a valid token they return 403 until the repo licence is accepted on the account. |
+| `CIVITAI_API_KEY` | env only | Passed through to the vendored Civitai CLI. Without it, `models search` still works (public, no auth); `download`/`plan` show `auth: required` until set. |
+
+HF search works with no key. Set the keys once in the server's environment:
+
+```sh
+export HF_TOKEN="$(vw run --env HF_TOKEN='huggingface.co' -- printenv HF_TOKEN)"
+export CIVITAI_API_KEY="$(vw run --env CIVITAI_TOKEN='Civit AI' -- printenv CIVITAI_TOKEN)"
+```
+
+Then verify with `hf_search_models` and `civitai_search_models`.
+
 ## Civitai
 
 No Linux binary is published upstream. `civitai` on PATH (extensionless)
