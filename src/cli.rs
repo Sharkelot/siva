@@ -3,7 +3,7 @@
 //! Builders are pure and unit-tested; runners only execute them.
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path, process::Stdio};
 
 pub fn comfy_bin() -> String {
@@ -109,12 +109,59 @@ pub fn run_template_args(name: &str, params: &[(String, Value)], allow_spend: bo
     a
 }
 
-pub fn nodes_args(action: &str, name: Option<&str>, query: Option<&str>, limit: Option<u32>) -> Vec<String> {
+pub fn nodes_args(action: &str, name: Option<&str>, query: Option<&str>, limit: Option<u32>, category: Option<&str>) -> Vec<String> {
     match action {
         "show" => vec!["nodes".into(), "show".into(), name.unwrap_or_default().into()],
         "search" => { let mut a = vec!["nodes".into(), "search".into(), query.unwrap_or_default().into()]; if let Some(l) = limit { a.extend(["--limit".into(), l.to_string()]); } a }
-        _ => { let mut a = vec!["nodes".into(), "ls".into()]; if let Some(q) = query.filter(|s| !s.trim().is_empty()) { a.extend(["--category".into(), q.into()]); } if let Some(l) = limit { a.extend(["--limit".into(), l.to_string()]); } a }
+        // ls: --category from `category` (falling back to `query` for
+        // back-compat); bare calls cap at 100 rows, not all 4779.
+        _ => { let mut a = vec!["nodes".into(), "ls".into()]; if let Some(c) = category.filter(|s| !s.trim().is_empty()).or_else(|| query.filter(|s| !s.trim().is_empty())) { a.extend(["--category".into(), c.into()]); } a.extend(["--limit".into(), limit.unwrap_or(100).to_string()]); a }
     }
+}
+
+pub fn route_upstream_args(name: &str, limit: u32) -> Vec<String> {
+    vec!["nodes".into(), "upstream".into(), name.into(), "--limit".into(), limit.to_string()]
+}
+pub fn route_downstream_args(name: &str, limit: u32) -> Vec<String> {
+    vec!["nodes".into(), "downstream".into(), name.into(), "--limit".into(), limit.to_string()]
+}
+/// `path` has no --limit: --max-depth/--max-paths/--exact|--loose only.
+pub fn route_path_args(from_type: &str, to_type: &str, max_depth: u32, max_paths: u32, exact: bool) -> Vec<String> {
+    vec!["nodes".into(), "path".into(), from_type.into(), to_type.into(),
+        "--max-depth".into(), max_depth.to_string(), "--max-paths".into(), max_paths.to_string(),
+        if exact { "--exact".into() } else { "--loose".into() }]
+}
+pub fn catalog_types_args(limit: Option<u32>) -> Vec<String> {
+    let mut a = vec!["nodes".into(), "types".into()];
+    if let Some(l) = limit { a.extend(["--limit".into(), l.to_string()]); }
+    a
+}
+pub fn catalog_categories_args(prefix: Option<&str>, limit: Option<u32>) -> Vec<String> {
+    let mut a = vec!["nodes".into(), "categories".into()];
+    if let Some(p) = prefix.filter(|s| !s.trim().is_empty()) { a.extend(["--prefix".into(), p.into()]); }
+    if let Some(l) = limit { a.extend(["--limit".into(), l.to_string()]); }
+    a
+}
+pub fn node_lookup_args(name: &str) -> Vec<String> { vec!["nodes".into(), "show".into(), name.into()] }
+
+/// Resolve a friendly name against one `/object_info` fetch: exact class,
+/// then display name (case-insensitive), then `search_aliases`
+/// (case-insensitive). Returns the first stage with hits.
+pub fn resolve_alias(info: &Value, query: &str) -> Value {
+    let q = query.trim();
+    let entries: Vec<(&str, &Value)> = info.as_object().map(|o| o.iter().map(|(k, v)| (k.as_str(), v)).collect()).unwrap_or_default();
+    let mut stage = |via: &str, pred: &dyn Fn(&str, &Value) -> bool| -> Value {
+        let hits: Vec<Value> = entries.iter().filter(|(k, v)| pred(k, v))
+            .map(|(k, v)| json!({"class": k, "display_name": v.get("display_name").and_then(Value::as_str).unwrap_or(""), "matched_via": via}))
+            .collect();
+        if hits.is_empty() { return Value::Null; }
+        let first = hits[0].clone();
+        json!({"query": q, "class": first["class"], "display_name": first["display_name"], "matched_via": via, "candidates": hits})
+    };
+    let v = stage("exact_class", &|k, _| k == q); if !v.is_null() { return v; }
+    let v = stage("display_name", &|_, v| v.get("display_name").and_then(Value::as_str).is_some_and(|d| d.eq_ignore_ascii_case(q))); if !v.is_null() { return v; }
+    let alias = stage("search_aliases", &|_, v| v.get("search_aliases").and_then(Value::as_array).is_some_and(|a| a.iter().filter_map(Value::as_str).any(|x| x.eq_ignore_ascii_case(q))));
+    if alias.is_null() { json!({"query": q, "class": Value::Null, "display_name": Value::Null, "matched_via": Value::Null, "candidates": []}) } else { alias }
 }
 
 pub fn workflow_slots_args(file: &str) -> Vec<String> { vec!["workflow".into(), "slots".into(), file.into()] }
@@ -246,6 +293,32 @@ mod tests {
         let a = run_template_args("image_flux", &[("prompt".into(), json!("hi"))], true);
         assert!(a.contains(&"--allow-spend".to_owned()));
         assert!(a.contains(&"prompt=hi".to_owned()));
+    }
+    #[test]
+    fn node_browser_builders() {
+        // ls: bare call caps at 100; category only from query/category.
+        assert_eq!(nodes_args("ls", None, None, None, None), vec!["nodes", "ls", "--limit", "100"]);
+        assert_eq!(nodes_args("ls", None, Some("sampling/*"), Some(5), None), vec!["nodes", "ls", "--category", "sampling/*", "--limit", "5"]);
+        assert_eq!(nodes_args("ls", None, Some("q"), None, Some("loaders*")), vec!["nodes", "ls", "--category", "loaders*", "--limit", "100"]);
+        assert_eq!(route_upstream_args("KSampler", 20), vec!["nodes", "upstream", "KSampler", "--limit", "20"]);
+        assert_eq!(route_downstream_args("CheckpointLoaderSimple", 100), vec!["nodes", "downstream", "CheckpointLoaderSimple", "--limit", "100"]);
+        let p = route_path_args("MODEL", "IMAGE", 6, 10, true);
+        assert_eq!(p, vec!["nodes", "path", "MODEL", "IMAGE", "--max-depth", "6", "--max-paths", "10", "--exact"]);
+        assert!(!p.contains(&"--limit".to_owned()));
+        assert!(route_path_args("MODEL", "IMAGE", 2, 1, false).contains(&"--loose".to_owned()));
+        assert_eq!(catalog_types_args(Some(25)), vec!["nodes", "types", "--limit", "25"]);
+        assert_eq!(catalog_categories_args(Some("sampling"), None), vec!["nodes", "categories", "--prefix", "sampling"]);
+        assert_eq!(catalog_categories_args(None, None), vec!["nodes", "categories"]);
+        assert_eq!(node_lookup_args("KSampler"), vec!["nodes", "show", "KSampler"]);
+    }
+    #[test]
+    fn resolve_alias_order() {
+        let info = json!({"CheckpointLoaderSimple": {"display_name": "Load Checkpoint", "search_aliases": ["load checkpoint", "ckpt"]}, "KSampler": {"display_name": "KSampler", "search_aliases": ["sampler"]}});
+        assert_eq!(resolve_alias(&info, "KSampler")["matched_via"], "exact_class");
+        assert_eq!(resolve_alias(&info, "Load Checkpoint")["class"], "CheckpointLoaderSimple");
+        assert_eq!(resolve_alias(&info, "load checkpoint")["matched_via"], "display_name"); // display beats alias
+        assert_eq!(resolve_alias(&info, "ckpt")["matched_via"], "search_aliases");
+        assert_eq!(resolve_alias(&info, "nope")["class"], Value::Null);
     }
     #[test]
     fn misc_builders() {

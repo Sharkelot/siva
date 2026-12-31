@@ -174,7 +174,7 @@ pub fn run_template_args(name: str, params: [(str, std.json.Value)], allow_spend
     a
 }
 
-pub fn nodes_args(action: str, name: Option<str>, query: Option<str>, limit: Option<u64>) -> Vec<str> {
+pub fn nodes_args(action: str, name: Option<str>, query: Option<str>, limit: Option<u64>, category: Option<str>) -> Vec<str> {
     let a: Vec<str> = Vec.new<str>()
     push_str(mut a, "nodes")
     match action {
@@ -191,17 +191,88 @@ pub fn nodes_args(action: str, name: Option<str>, query: Option<str>, limit: Opt
             }
         },
         _ => {
+            // ls: --category from `category` (falling back to `query`);
+            // bare calls cap at 100 rows, not all 4779.
             push_str(mut a, "ls")
-            if query is .Some(q) && !q.trim().is_empty() {
+            let cat: Option<str> = if category is .Some(c) { if !c.trim().is_empty() { .Some(c.clone()) } else { query } } else { query }
+            if cat is .Some(q) && !q.trim().is_empty() {
                 push_str(mut a, "--category")
                 push_str(mut a, q)
             }
-            if limit is .Some(l) {
-                push_str(mut a, "--limit")
-                push_str(mut a, "$l")
-            }
+            let l: u64 = limit ?? 100
+            push_str(mut a, "--limit")
+            push_str(mut a, "$l")
         },
     }
+    a
+}
+
+pub fn route_upstream_args(name: str, limit: u64) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "upstream")
+    push_str(mut a, name)
+    push_str(mut a, "--limit")
+    push_str(mut a, "$limit")
+    a
+}
+
+pub fn route_downstream_args(name: str, limit: u64) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "downstream")
+    push_str(mut a, name)
+    push_str(mut a, "--limit")
+    push_str(mut a, "$limit")
+    a
+}
+
+/// `path` has no --limit: --max-depth/--max-paths/--exact|--loose only.
+pub fn route_path_args(from_type: str, to_type: str, max_depth: u64, max_paths: u64, exact: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "path")
+    push_str(mut a, from_type)
+    push_str(mut a, to_type)
+    push_str(mut a, "--max-depth")
+    push_str(mut a, "$max_depth")
+    push_str(mut a, "--max-paths")
+    push_str(mut a, "$max_paths")
+    push_str(mut a, if exact { "--exact" } else { "--loose" })
+    a
+}
+
+pub fn catalog_types_args(limit: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "types")
+    if limit is .Some(l) {
+        push_str(mut a, "--limit")
+        push_str(mut a, "$l")
+    }
+    a
+}
+
+pub fn catalog_categories_args(prefix: Option<str>, limit: Option<u64>) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "categories")
+    if prefix is .Some(p) && !p.trim().is_empty() {
+        push_str(mut a, "--prefix")
+        push_str(mut a, p)
+    }
+    if limit is .Some(l) {
+        push_str(mut a, "--limit")
+        push_str(mut a, "$l")
+    }
+    a
+}
+
+pub fn node_lookup_args(name: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new<str>()
+    push_str(mut a, "nodes")
+    push_str(mut a, "show")
+    push_str(mut a, name)
     a
 }
 
@@ -391,6 +462,21 @@ test "template runnable gate" {
     let a: Vec<str> = run_template_args("image_flux", [("prompt", .Str { value: "hi" })], true)
     assert a.contains("--allow-spend")
     assert a.contains("prompt=hi")
+}
+
+test "node browser builders" {
+    assert nodes_args("ls", .None, .None, .None, .None) == ["nodes", "ls", "--limit", "100"].to_vec()
+    assert nodes_args("ls", .None, .Some("sampling/*"), .Some(5), .None) == ["nodes", "ls", "--category", "sampling/*", "--limit", "5"].to_vec()
+    assert nodes_args("ls", .None, .Some("q"), .None, .Some("loaders*")) == ["nodes", "ls", "--category", "loaders*", "--limit", "100"].to_vec()
+    assert route_upstream_args("KSampler", 20) == ["nodes", "upstream", "KSampler", "--limit", "20"].to_vec()
+    assert route_downstream_args("CheckpointLoaderSimple", 100) == ["nodes", "downstream", "CheckpointLoaderSimple", "--limit", "100"].to_vec()
+    assert route_path_args("MODEL", "IMAGE", 6, 10, true) == ["nodes", "path", "MODEL", "IMAGE", "--max-depth", "6", "--max-paths", "10", "--exact"].to_vec()
+    assert !route_path_args("MODEL", "IMAGE", 6, 10, true).contains("--limit")
+    assert route_path_args("MODEL", "IMAGE", 2, 1, false).contains("--loose")
+    assert catalog_types_args(.Some(25)) == ["nodes", "types", "--limit", "25"].to_vec()
+    assert catalog_categories_args(.Some("sampling"), .None) == ["nodes", "categories", "--prefix", "sampling"].to_vec()
+    assert catalog_categories_args(.None, .None) == ["nodes", "categories"].to_vec()
+    assert node_lookup_args("KSampler") == ["nodes", "show", "KSampler"].to_vec()
 }
 
 test "misc arg builders" {

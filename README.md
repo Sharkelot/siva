@@ -66,7 +66,7 @@ systemctl --user enable --now comfy-unified.service
    `hf_download_model` → verify with `list_local_models` / `object_info`.
 4. `run_workflow` (wait=false) → `job(action=wait)` → `fetch_outputs`.
 
-## Tools (39)
+## Tools (43)
 
 Server/core: `server_info`, `launch_comfyui`, `run_workflow`, `job`,
 `fetch_outputs`, `system_stats`, `free_vram`, `get_logs`, `upload_file`.
@@ -80,6 +80,16 @@ Templates: `search_templates`, `get_template`, `fetch_template` (writes file),
 
 Nodes/models: `nodes`, `get_node_info`, `object_info`, `search_models`,
 `list_local_models`, `download_model`.
+
+Node browser (live `comfy nodes`): `node_route` (upstream|downstream with
+`--limit` only, default 20 cap 100; `path` from_type → to_type with
+`--max-depth`/`--max-paths`/`--exact|--loose`, no `--limit`),
+`node_catalog` (`types` ranked by connectivity, `--limit` default 25;
+`categories` with `prefix`, counts per category, 851 total),
+`node_lookup` (one class via `nodes show`), `node_aliases` (friendly name /
+alias / display name → class from one cached `/object_info` fetch: exact
+class, then display name, then `search_aliases`). `nodes(action=ls)` caps
+at 100 rows by default and filters by `--category`.
 
 Bridge: `server_status`, `comfyui_discover`, `civitai_search_models`,
 `civitai_get_model`, `civitai_get_version`, `civitai_plan_download`,

@@ -1,0 +1,126 @@
+/// Node-browser helpers: alias resolution over one `/object_info` fetch.
+/// Mirrors Rust `cli::resolve_alias` (exact class, then display name, then
+/// `search_aliases`) and the in-memory cache there — Blood has no shared
+/// mutable state, so the cache is a file in `<data_dir>` (like the job
+/// store in state.blood): first call fetches, later calls read it.
+namespace siva
+
+pub fn ci_eq(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// Resolve a friendly name against one `/object_info` value. Returns the
+/// first stage with hits: exact class, display name (case-insensitive),
+/// then `search_aliases` (case-insensitive).
+pub fn resolve_alias(info: std.json.Value, query: str) -> std.json.Value {
+    let q: str = query.trim()
+    match info {
+        .Object { keys, values } => {
+            let via: str = resolve_stage(keys, values, q)
+            if via.is_empty() {
+                let b: std.json.ObjectBuilder = std.json.object()
+                b.push("query", .Str { value: q.clone() })
+                b.push("class", .Null)
+                b.push("display_name", .Null)
+                b.push("matched_via", .Null)
+                b.push("candidates", .List { items: std.buf.new<std.json.Value>() })
+                b.finish()
+            } else {
+                resolve_with_via(keys, values, q, via)
+            }
+        },
+        _ => {
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("query", .Str { value: q.clone() })
+            b.push("class", .Null)
+            b.push("display_name", .Null)
+            b.push("matched_via", .Null)
+            b.push("candidates", .List { items: std.buf.new<std.json.Value>() })
+            b.finish()
+        },
+    }
+}
+
+priv fn resolve_stage(keys: buf<str>, values: buf<std.json.Value>, q: str) -> str {
+    if alias_hit(keys, values, q, "exact_class") { return "exact_class" }
+    if alias_hit(keys, values, q, "display_name") { return "display_name" }
+    if alias_hit(keys, values, q, "search_aliases") { return "search_aliases" }
+    ""
+}
+
+priv fn alias_hit(keys: buf<str>, values: buf<std.json.Value>, q: str, via: str) -> bool {
+    for i in 0..keys.len() {
+        if matches_alias(keys.get(i), values.get(i), q, via) { return true }
+    }
+    false
+}
+
+priv fn matches_alias(class: str, v: std.json.Value, q: str, via: str) -> bool {
+    match via {
+        "exact_class" => class == q,
+        "display_name" => if str_field(v, "display_name") is .Some(d) { ci_eq(d, q) } else { false },
+        _ => alias_list_hit(v, q),
+    }
+}
+
+priv fn alias_list_hit(v: std.json.Value, q: str) -> bool {
+    if v.get_view("search_aliases") is .Some(view) {
+        match view {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let a: std.json.Value = items.get(i)
+                    match a {
+                        .Str { value: s } => if ci_eq(s, q) { return true },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn resolve_with_via(keys: buf<str>, values: buf<std.json.Value>, q: str, via: str) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        let class: str = keys.get(i)
+        if matches_alias(class, values.get(i), q, via) {
+            let b: std.json.ObjectBuilder = std.json.object()
+            b.push("class", .Str { value: class.clone() })
+            b.push("display_name", .Str { value: str_field(values.get(i), "display_name") ?? "" })
+            b.push("matched_via", .Str { value: via.clone() })
+            items.push(b.finish())
+        }
+    }
+    let first: std.json.Value = items.get(0)
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("query", .Str { value: q.clone() })
+    b.push("class", .Str { value: str_field(first, "class") ?? "" })
+    b.push("display_name", .Str { value: str_field(first, "display_name") ?? "" })
+    b.push("matched_via", .Str { value: via.clone() })
+    b.push("candidates", .List { items: items })
+    b.finish()
+}
+
+/// One `/object_info` fetch, cached in `<data_dir>/object_info.json`.
+pub fn cached_object_info(ctx: AppCtx) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Net } {
+    let path: str = std.path.join(ctx.data_dir, "object_info.json")
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if !text.is_empty() {
+        let v: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        return .Some(v)
+    }
+    if http_json(ctx.base_url, "/object_info") is .Some(v) {
+        let _ = try std.sys.write_text(path, v.encode())
+        return .Some(v)
+    }
+    .None
+}
+
+test "resolve_alias order" {
+    let info: std.json.Value = std.json.Value.parse("{\"CheckpointLoaderSimple\": {\"display_name\": \"Load Checkpoint\", \"search_aliases\": [\"load checkpoint\", \"ckpt\"]}, \"KSampler\": {\"display_name\": \"KSampler\", \"search_aliases\": [\"sampler\"]}}") ?? .Null
+    assert str_field(resolve_alias(info, "KSampler"), "matched_via") == .Some("exact_class")
+    assert str_field(resolve_alias(info, "Load Checkpoint"), "class") == .Some("CheckpointLoaderSimple")
+    assert str_field(resolve_alias(info, "load checkpoint"), "matched_via") == .Some("display_name")
+    assert str_field(resolve_alias(info, "ckpt"), "matched_via") == .Some("search_aliases")
+    assert str_field(resolve_alias(info, "nope"), "class") == .None
+}

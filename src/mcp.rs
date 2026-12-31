@@ -42,6 +42,13 @@ impl ComfyUnified {
         if !resp.status().is_success() { anyhow::bail!("GET {path} -> HTTP {}", resp.status()); }
         Ok(resp.json().await?)
     }
+    /// One /object_info fetch, cached in memory for the server's lifetime.
+    async fn object_info_cached(&self) -> Result<Value> {
+        if let Some(v) = self.state.object_info_cache.read().ok().and_then(|c| c.clone()) { return Ok(v); }
+        let v = self.http_json("/object_info").await?;
+        if let Ok(mut c) = self.state.object_info_cache.write() { *c = Some(v.clone()); }
+        Ok(v)
+    }
     async fn http_post(&self, path: &str, body: Option<Value>) -> Result<Value> {
         let client = reqwest::Client::builder().no_proxy().build()?;
         let mut req = client.post(join_url(&self.base(), path));
@@ -77,7 +84,11 @@ inp!(TemplateSearchInput { pub query: Option<String>, pub kind: Option<String>, 
 inp!(TemplateNameInput { pub name: String, pub check_local: Option<bool>, });
 inp!(FetchTemplateInput { pub name: String, pub out_path: String, pub check_local: Option<bool>, });
 inp!(RunTemplateInput { pub name: String, pub params: Option<HashMap<String, Value>>, pub allow_spend: Option<bool>, });
-inp!(NodesInput { pub action: Option<String>, pub name: Option<String>, pub query: Option<String>, pub limit: Option<u32>, });
+inp!(NodesInput { pub action: Option<String>, pub name: Option<String>, pub query: Option<String>, pub limit: Option<u32>, pub category: Option<String>, });
+inp!(NodeRouteInput { pub action: String, pub name: Option<String>, pub from_type: Option<String>, pub to_type: Option<String>, pub limit: Option<u32>, pub max_depth: Option<u32>, pub max_paths: Option<u32>, pub exact: Option<bool>, });
+inp!(NodeCatalogInput { pub action: String, pub limit: Option<u32>, pub prefix: Option<String>, });
+inp!(NodeLookupInput { pub name: String, });
+inp!(NodeAliasesInput { pub query: Option<String>, pub name: Option<String>, });
 inp!(ObjectInfoInput { pub class: Option<String>, });
 inp!(ModelsSearchInput { pub query: Option<String>, pub folder: Option<String>, pub limit: Option<u32>, });
 inp!(DownloadModelInput { pub url: String, pub relative_path: Option<String>, pub filename: Option<String>, pub background: Option<bool>, });
@@ -303,10 +314,50 @@ impl ComfyUnified {
     }
 
     // ----- nodes / object_info -----
-    #[tool(name = "nodes", description = "Introspect node classes: action ls|search|show. show takes `name` (one class), search takes `query`.")]
+    #[tool(name = "nodes", description = "Introspect node classes: action ls|search|show. show takes `name` (one class), search takes `query`. ls caps at 100 rows by default and filters by --category (query or `category`).")]
     async fn nodes(&self, Parameters(i): Parameters<NodesInput>) -> Result<CallToolResult, McpError> {
-        match self.cli.run_json(&cli::nodes_args(i.action.as_deref().unwrap_or("ls"), i.name.as_deref(), i.query.as_deref(), i.limit)).await {
+        match self.cli.run_json(&cli::nodes_args(i.action.as_deref().unwrap_or("ls"), i.name.as_deref(), i.query.as_deref(), i.limit, i.category.as_deref())).await {
             Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)),
+        }
+    }
+
+    #[tool(name = "node_route", description = "Route between node classes / types: action upstream|downstream (one class `name`, --limit only, default 20, cap 100) or path (from_type -> to_type, --max-depth default 6, --max-paths default 10, exact default true; no --limit).")]
+    async fn node_route(&self, Parameters(i): Parameters<NodeRouteInput>) -> Result<CallToolResult, McpError> {
+        let limit = i.limit.unwrap_or(20).clamp(1, 100);
+        let args = match i.action.as_str() {
+            "upstream" => match &i.name { Some(n) => cli::route_upstream_args(n, limit), None => return Ok(tool_error("name (node class) is required for upstream")) },
+            "downstream" => match &i.name { Some(n) => cli::route_downstream_args(n, limit), None => return Ok(tool_error("name (node class) is required for downstream")) },
+            "path" => match (&i.from_type, &i.to_type) {
+                (Some(f), Some(t)) => cli::route_path_args(f, t, i.max_depth.unwrap_or(6), i.max_paths.unwrap_or(10), i.exact.unwrap_or(true)),
+                _ => return Ok(tool_error("from_type and to_type are required for path")),
+            },
+            _ => return Ok(tool_error("action must be upstream, downstream, or path")),
+        };
+        match self.cli.run_json(&args).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "node_catalog", description = "Browse the node browser catalog: action types (connection types ranked by connectivity, --limit default 25) or categories (counts per category, optional `prefix` filter; 851 categories total).")]
+    async fn node_catalog(&self, Parameters(i): Parameters<NodeCatalogInput>) -> Result<CallToolResult, McpError> {
+        let args = match i.action.as_str() {
+            "types" => cli::catalog_types_args(Some(i.limit.unwrap_or(25))),
+            "categories" => cli::catalog_categories_args(i.prefix.as_deref(), i.limit),
+            _ => return Ok(tool_error("action must be types or categories")),
+        };
+        match self.cli.run_json(&args).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "node_lookup", description = "One class via `comfy nodes show` (live env): display name, category, pack, labels, description, inputs with required/optional/hidden, link vs widget, defaults and choices.")]
+    async fn node_lookup(&self, Parameters(i): Parameters<NodeLookupInput>) -> Result<CallToolResult, McpError> {
+        match self.cli.run_json(&cli::node_lookup_args(&i.name)).await { Ok(v) => ok_json(v), Err(e) => Ok(tool_error(e)) }
+    }
+
+    #[tool(name = "node_aliases", description = "Resolve a friendly name / alias / display name to a class from one cached /object_info fetch: exact class, then display name, then search_aliases. Pass `query` (or `name`).")]
+    async fn node_aliases(&self, Parameters(i): Parameters<NodeAliasesInput>) -> Result<CallToolResult, McpError> {
+        let Some(query) = i.query.or(i.name) else { return Ok(tool_error("query (or name) is required")) };
+        if let Err(e) = check_query(&query, "query") { return Ok(tool_error(e)); }
+        match self.object_info_cached().await {
+            Ok(info) => ok_json(cli::resolve_alias(&info, &query)),
+            Err(e) => Ok(tool_error(e)),
         }
     }
 

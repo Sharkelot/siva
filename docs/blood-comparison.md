@@ -2,7 +2,7 @@
 
 The Rust binary (`src/`, `cargo build --release`) is the reference. The Blood
 port lives in `blood/` (package `siva`, Blood 0.0.28) and implements the same
-39 tools, the same headless stdio MCP default, the same `--http --bind
+43 tools, the same headless stdio MCP default, the same `--http --bind
 127.0.0.1:8765` mode, the same env (`COMFY_LOCAL_URL`, `COMFY_WHERE`), the same
 canonical backend `:8188`, and the same launch line
 `comfy launch --background -- --port 8188`. Nothing in the Rust tree changed.
@@ -12,7 +12,7 @@ Build the Blood binary:
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 cd blood
-blood test            # 22 tests
+blood test            # 24 tests
 blood check && blood lint
 blood build -o siva   # gitignored; /siva in blood/.gitignore
 ```
@@ -31,11 +31,11 @@ blood build -o siva   # gitignored; /siva in blood/.gitignore
 | Clean build | `cargo build --release --locked`: **49.6 s** | `blood build -o siva`: **1.5 s** |
 | Binary size | **20 MB** (stripped, LTO fat) | **773 KB** (stripped) |
 | Idle RSS (initialize, stdio) | 6,092 KB | 2,824 KB |
-| Tests | `cargo test --locked`: **18 passed** | `blood test`: **22 passed** |
+| Tests | `cargo test --locked`: **20 passed** | `blood test`: **24 passed** |
 | Edit → check | cold `cargo check`: 14.2 s; warm: 0.08 s | one-line edit: **0.013 s** (incremental store); `blood check`: ok |
-| `tools/list` | 39 | 39 |
+| `tools/list` | 43 | 43 |
 | `server_info` live | comfyui 0.50.0, queue present | comfyui 0.50.0, queue present |
-| Hermes | `hermes -p research-goblin mcp test comfy-unified`: ✓ Connected, 39 tools | same, on `blood/siva`: ✓ Connected (592 ms), 39 tools |
+| Hermes | `hermes -p research-goblin mcp test comfy-unified`: ✓ Connected, 43 tools | same, on `blood/siva`: ✓ Connected (592 ms), 43 tools |
 
 Both numbers are real: Blood's win is cold start, not warm check — a warm
 `cargo check` (0.08 s) is in the same league as Blood's incremental check.
@@ -45,7 +45,7 @@ after `cargo clean`.
 
 ## Equivalence evidence
 
-- `tools/list` returns 39 tools from both binaries (names and order match
+- `tools/list` returns 43 tools from both binaries (names and order match
   `README.md`).
 - `server_info` against the live backend reports `comfyui_version 0.50.0` and
   a populated queue from both.
@@ -61,7 +61,7 @@ after `cargo clean`.
   `--no-update-check`; the download returns a UUID and writes a job file.
 - `hf_search_models` returns live hub results; `hf_download_model` lands in
   `~/ComfyUI-Shared/models/<folder>` and reports bytes/loader.
-- `--http` on the Blood binary: `/health` → `siva 0.1.0`, `tools/list` → 39,
+- `--http` on the Blood binary: `/health` → `siva 0.1.0`, `tools/list` → 43,
   `server_info` live. (Port 8765 was already held by the Rust service in the
   test, so the Blood server was exercised on 8766.)
 
@@ -128,3 +128,8 @@ CLI and one HTTP backend — the typed-effects split is a genuine improvement
 over the Rust version's implicit tokio/reqwest boundaries. It is not yet a
 drop-in replacement for anything needing HTTPS, async jobs, or a large
 ecosystem.
+- Node browser (added 2026-12-31, both faces): `node_route`, `node_catalog`,
+  `node_lookup`, `node_aliases` — live-verified on both binaries (upstream
+  KSampler, downstream CheckpointLoaderSimple, path MODEL → IMAGE, types
+  default 25, categories 851, lookup KSampler, aliases "load checkpoint" →
+  `CheckpointLoaderSimple`). `nodes(action=ls)` caps at 100 rows by default.

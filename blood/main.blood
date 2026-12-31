@@ -2,7 +2,7 @@
 /// Default: stdio (newline-delimited JSON-RPC, headless; needs only the
 /// ComfyUI backend on :8188). `--http [--bind 127.0.0.1:8765]`: HTTP
 /// streamable-style JSON-RPC on /mcp plus /health. The Rust binary in
-/// `../src` is the reference; this port mirrors its 39 tools, arg builders,
+/// `../src` is the reference; this port mirrors its 43 tools, arg builders,
 /// env vars (COMFY_LOCAL_URL, COMFY_WHERE) and launch line.
 namespace siva
 
@@ -138,7 +138,11 @@ pub fn tool_defs() -> Vec<(str, str, Vec<PropSpec>)> {
     d.push(("fetch_template", "Fetch a template's workflow JSON to out_path (`comfy templates fetch -o`). Writes the file; stdout alone is never the result.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "out_path", json_type: "string", required: true }, PropSpec { name: "check_local", json_type: "boolean", required: false }]))
     d.push(("check_template", "Report whether a gallery template is runnable on THIS install (`comfy templates check`): models present vs missing, partner-API need, custom nodes.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "check_local", json_type: "boolean", required: false }]))
     d.push(("run_template", "Run a gallery template (`comfy run-template`). MANDATORY: checks local runnability first and refuses when non-runnable.", [PropSpec { name: "name", json_type: "string", required: true }, PropSpec { name: "params", json_type: "object", required: false }, PropSpec { name: "allow_spend", json_type: "boolean", required: false }]))
-    d.push(("nodes", "Introspect node classes: action ls|search|show. show takes `name`, search takes `query`.", [PropSpec { name: "action", json_type: "string", required: false }, PropSpec { name: "name", json_type: "string", required: false }, PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
+    d.push(("nodes", "Introspect node classes: action ls|search|show. show takes `name`, search takes `query`. ls caps at 100 rows by default and filters by --category (query or `category`).", [PropSpec { name: "action", json_type: "string", required: false }, PropSpec { name: "name", json_type: "string", required: false }, PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }, PropSpec { name: "category", json_type: "string", required: false }]))
+    d.push(("node_route", "Route between node classes / types: action upstream|downstream (one class `name`, --limit only, default 20, cap 100) or path (from_type -> to_type, --max-depth default 6, --max-paths default 10, exact default true; no --limit).", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "name", json_type: "string", required: false }, PropSpec { name: "from_type", json_type: "string", required: false }, PropSpec { name: "to_type", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }, PropSpec { name: "max_depth", json_type: "integer", required: false }, PropSpec { name: "max_paths", json_type: "integer", required: false }, PropSpec { name: "exact", json_type: "boolean", required: false }]))
+    d.push(("node_catalog", "Browse the node browser catalog: action types (connection types ranked by connectivity, --limit default 25) or categories (counts per category, optional `prefix` filter; 851 categories total).", [PropSpec { name: "action", json_type: "string", required: true }, PropSpec { name: "limit", json_type: "integer", required: false }, PropSpec { name: "prefix", json_type: "string", required: false }]))
+    d.push(("node_lookup", "One class via `comfy nodes show` (live env): display name, category, pack, labels, description, inputs with required/optional/hidden, link vs widget, defaults and choices.", [PropSpec { name: "name", json_type: "string", required: true }]))
+    d.push(("node_aliases", "Resolve a friendly name / alias / display name to a class from one cached /object_info fetch: exact class, then display name, then search_aliases. Pass `query` (or `name`).", [PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "name", json_type: "string", required: false }]))
     d.push(("get_node_info", "Full schema (inputs/outputs/defaults) for one node class via `comfy nodes show`.", [PropSpec { name: "name", json_type: "string", required: true }]))
     d.push(("object_info", "Raw GET /object_info, or /object_info/<class> for one node class.", [PropSpec { name: "class", json_type: "string", required: false }]))
     d.push(("search_models", "Search local model files with `comfy models search --where local` (always pass --type/folder: the index is large).", [PropSpec { name: "query", json_type: "string", required: false }, PropSpec { name: "folder", json_type: "string", required: false }, PropSpec { name: "limit", json_type: "integer", required: false }]))
@@ -239,7 +243,11 @@ pub fn call_tool(ctx: AppCtx, name: str, args: std.json.Value) -> std.json.Value
         "fetch_template" => tool_fetch_template(ctx, args),
         "check_template" => tool_check_template(ctx, args),
         "run_template" => tool_run_template(ctx, args),
-        "nodes" => call_comfy(ctx, nodes_args(str_arg(args, "action") ?? "ls", str_arg(args, "name"), str_arg(args, "query"), u64_arg(args, "limit")).view_of()),
+        "nodes" => call_comfy(ctx, nodes_args(str_arg(args, "action") ?? "ls", str_arg(args, "name"), str_arg(args, "query"), u64_arg(args, "limit"), str_arg(args, "category")).view_of()),
+        "node_route" => tool_node_route(ctx, args),
+        "node_catalog" => tool_node_catalog(ctx, args),
+        "node_lookup" => tool_node_lookup(ctx, args),
+        "node_aliases" => tool_node_aliases(ctx, args),
         "get_node_info" => tool_get_node_info(ctx, args),
         "object_info" => tool_object_info(ctx, args),
         "search_models" => call_comfy(ctx, models_search_args(str_arg(args, "query"), str_arg(args, "folder"), u64_arg(args, "limit")).view_of()),
@@ -413,6 +421,48 @@ pub fn tool_run_template(ctx: AppCtx, args: std.json.Value) -> std.json.Value ne
         }
     }
     call_comfy(ctx, run_template_args(name, params.view_of(), bool_arg(args, "allow_spend") ?? false).view_of())
+}
+
+pub fn tool_node_route(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let action: str = str_arg(args, "action") ?? ""
+    let raw_limit: u64 = u64_arg(args, "limit") ?? 20
+    let limit: u64 = if raw_limit > 100 { 100 } else { raw_limit }
+    if limit == 0 { return json_err("limit must be at least 1") }
+    match action {
+        "upstream" => if str_arg(args, "name") is .Some(n) { call_comfy(ctx, route_upstream_args(n, limit).view_of()) } else { json_err("name (node class) is required for upstream") },
+        "downstream" => if str_arg(args, "name") is .Some(n) { call_comfy(ctx, route_downstream_args(n, limit).view_of()) } else { json_err("name (node class) is required for downstream") },
+        "path" => if str_arg(args, "from_type") is .Some(f) && str_arg(args, "to_type") is .Some(t) {
+            call_comfy(ctx, route_path_args(f, t, u64_arg(args, "max_depth") ?? 6, u64_arg(args, "max_paths") ?? 10, bool_arg(args, "exact") ?? true).view_of())
+        } else { json_err("from_type and to_type are required for path") },
+        _ => json_err("action must be upstream, downstream, or path"),
+    }
+}
+
+pub fn tool_node_catalog(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    match str_arg(args, "action") ?? "" {
+        "types" => call_comfy(ctx, catalog_types_args(.Some(u64_arg(args, "limit") ?? 25)).view_of()),
+        "categories" => call_comfy(ctx, catalog_categories_args(str_arg(args, "prefix"), u64_arg(args, "limit")).view_of()),
+        _ => json_err("action must be types or categories"),
+    }
+}
+
+pub fn tool_node_lookup(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    if str_arg(args, "name") is .Some(n) {
+        call_comfy(ctx, node_lookup_args(n).view_of())
+    } else {
+        json_err("name (node class) is required")
+    }
+}
+
+pub fn tool_node_aliases(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Net } {
+    let query: Option<str> = if str_arg(args, "query") is .Some(q) { .Some(q) } else { str_arg(args, "name") }
+    if query is .Some(q) {
+        if validate_text("query", q) is .Some(e) { return json_err(e) }
+        if cached_object_info(ctx) is .Some(info) { return resolve_alias(info, q) }
+        json_err("GET /object_info failed")
+    } else {
+        json_err("query (or name) is required")
+    }
 }
 
 pub fn tool_get_node_info(ctx: AppCtx, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
@@ -637,11 +687,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     0
 }
 
-test "tools list has 39" {
+test "tools list has 43" {
     let v: std.json.Value = tools_list_json()
     if v.get_view("tools") is .Some(view) {
         match view {
-            .List { items } => assert items.len() == 39,
+            .List { items } => assert items.len() == 43,
             _ => assert false,
         }
     } else {

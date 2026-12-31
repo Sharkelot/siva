@@ -39,6 +39,7 @@ pub struct AppState {
     pub comfy_root: Option<PathBuf>,
     jobs: Arc<RwLock<HashMap<Uuid, DownloadJob>>>,
     cancellations: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
+    pub object_info_cache: Arc<RwLock<Option<serde_json::Value>>>,
 }
 
 impl AppState {
@@ -52,7 +53,7 @@ impl AppState {
         let models_root = std::env::var_os("COMFY_MODELS_DIR").map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("ComfyUI-Shared/models")))
             .unwrap_or_else(|| comfy_root.clone().map(|r| r.join("models")).unwrap_or_else(|| PathBuf::from("models")));
-        Arc::new(Self { base_url, data_dir, models_root, comfy_root, jobs: Arc::new(RwLock::new(HashMap::new())), cancellations: Arc::new(RwLock::new(HashMap::new())) })
+        Arc::new(Self { base_url, data_dir, models_root, comfy_root, jobs: Arc::new(RwLock::new(HashMap::new())), cancellations: Arc::new(RwLock::new(HashMap::new())), object_info_cache: Arc::new(RwLock::new(None)) })
     }
 
     pub fn job(&self, id: Uuid) -> Option<DownloadJob> { self.jobs.read().ok()?.get(&id).cloned() }
@@ -158,7 +159,7 @@ mod tests {
     #[test]
     fn cancel_unknown_job_errors() {
         // AppState::load reads env; exercise cancel via a manual instance.
-        let state = AppState { base_url: "http://127.0.0.1:8188".into(), data_dir: PathBuf::from("/tmp"), models_root: PathBuf::from("/tmp"), comfy_root: None, jobs: Arc::new(RwLock::new(HashMap::new())), cancellations: Arc::new(RwLock::new(HashMap::new())) };
+        let state = AppState { base_url: "http://127.0.0.1:8188".into(), data_dir: PathBuf::from("/tmp"), models_root: PathBuf::from("/tmp"), comfy_root: None, jobs: Arc::new(RwLock::new(HashMap::new())), cancellations: Arc::new(RwLock::new(HashMap::new())), object_info_cache: Arc::new(RwLock::new(None)) };
         assert!(state.cancel_job(Uuid::new_v4()).is_err());
     }
 }
