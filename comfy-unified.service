@@ -1,0 +1,13 @@
+[Unit]
+Description=comfy-unified MCP server (streamable-HTTP)
+After=network.target
+
+[Service]
+ExecStart=/home/coreys/Projects/comfy-unified/target/release/comfy-unified --http --bind 127.0.0.1:8765
+Environment=COMFY_LOCAL_URL=http://127.0.0.1:8188
+Environment=COMFY_WHERE=local
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

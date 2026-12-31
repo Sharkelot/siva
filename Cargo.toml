@@ -1,0 +1,31 @@
+[package]
+name = "comfy-unified"
+version = "0.1.0"
+edition = "2024"
+description = "Single Rust MCP server for ComfyUI: comfy-cli workflows, Civitai, HuggingFace, node-graph introspection"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rmcp = { version = "3", features = ["server", "transport-streamable-http-server", "transport-io"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["catch-panic", "limit", "set-header"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.0"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
+panic = "abort"
+strip = "symbols"
